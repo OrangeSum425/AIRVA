@@ -293,6 +293,7 @@ class ReviewEngine:
                     "transport": r["transport"],
                     "actual_program_version": r["actual_program_version"],
                     "actual_model": r["actual_model"],
+                    "actual_reasoning_effort": r["actual_reasoning_effort"],
                     "status": r["status"],
                     "is_simulated": bool(r["is_simulated"]),
                     "started_at": r["started_at"],

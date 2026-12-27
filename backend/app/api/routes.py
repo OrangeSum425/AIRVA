@@ -45,6 +45,7 @@ class AgentConfigUpdateRequest(BaseModel):
     args: list[str] | None = None
     runtime_cwd: str | None = None
     model_id: str | None = None
+    reasoning_effort: str | None = None
     role_default: str | None = None
     outbound_policy: dict[str, Any] | None = None
 
@@ -55,12 +56,16 @@ class AgentSimulateRequest(BaseModel):
     artifact_id: str = "N2"
     revision_id: str = "rev_n2_v1"
     prompt: str = ""
+    model_id: str | None = None
+    reasoning_effort: str | None = None
 
 
 class ChatSendRequest(BaseModel):
     content: str
     artifact_id: str | None = None
     revision_id: str | None = None
+    model_id: str | None = None
+    reasoning_effort: str | None = None
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     outbound_scope: dict[str, Any] = Field(default_factory=dict)
     scenario: str = "normal"
@@ -175,6 +180,8 @@ def build_router(
                 artifact_id=body.artifact_id,
                 revision_id=body.revision_id,
                 prompt_text=body.prompt,
+                model_id=body.model_id,
+                reasoning_effort=body.reasoning_effort,
             )
             return {"ok": True, "simulation": res}
         except KeyError as exc:
@@ -360,6 +367,8 @@ def build_router(
                     "artifact_id": r["artifact_id"],
                     "revision_id": r["revision_id"],
                     "content": r["content"],
+                    "model_id": r["model_id"],
+                    "reasoning_effort": r["reasoning_effort"],
                     "attachments": json.loads(r["attachments_json"]),
                     "outbound_scope": json.loads(r["outbound_scope_json"]),
                     "status": r["status"],
@@ -390,6 +399,8 @@ def build_router(
                 artifact_id=body.artifact_id or "N2",
                 revision_id=body.revision_id or "rev_n2_v1",
                 prompt_text=content,
+                model_id=body.model_id,
+                reasoning_effort=body.reasoning_effort,
             )
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -415,9 +426,10 @@ def build_router(
                 """
                 INSERT INTO chat_messages (
                     id, task_id, agent_profile_id, session_id, run_id, sender,
-                    artifact_id, revision_id, content, attachments_json, outbound_scope_json,
+                    artifact_id, revision_id, content, model_id, reasoning_effort,
+                    attachments_json, outbound_scope_json,
                     status, is_background_late, is_simulated, created_at
-                ) VALUES (?, ?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, 'delivered', 0, 1, ?)
+                ) VALUES (?, ?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, 'delivered', 0, 1, ?)
                 """,
                 (
                     user_msg_id,
@@ -428,6 +440,8 @@ def build_router(
                     body.artifact_id,
                     body.revision_id,
                     content,
+                    sim["model_id"],
+                    sim["reasoning_effort"],
                     json.dumps(sanitize_payload(body.attachments), ensure_ascii=False),
                     json.dumps(sanitize_payload(body.outbound_scope), ensure_ascii=False),
                     now,
@@ -438,9 +452,10 @@ def build_router(
                 """
                 INSERT INTO chat_messages (
                     id, task_id, agent_profile_id, session_id, run_id, sender,
-                    artifact_id, revision_id, content, attachments_json, outbound_scope_json,
+                    artifact_id, revision_id, content, model_id, reasoning_effort,
+                    attachments_json, outbound_scope_json,
                     status, is_background_late, is_simulated, created_at
-                ) VALUES (?, ?, ?, ?, ?, 'agent', ?, ?, ?, '[]', '{}', ?, 0, 1, ?)
+                ) VALUES (?, ?, ?, ?, ?, 'agent', ?, ?, ?, ?, ?, '[]', '{}', ?, 0, 1, ?)
                 """,
                 (
                     reply_msg_id,
@@ -451,6 +466,8 @@ def build_router(
                     body.artifact_id,
                     body.revision_id,
                     reply_content,
+                    sim["model_id"],
+                    sim["reasoning_effort"],
                     reply_status,
                     utc_now_iso(),
                 ),
@@ -460,9 +477,10 @@ def build_router(
                     """
                     INSERT INTO chat_messages (
                         id, task_id, agent_profile_id, session_id, run_id, sender,
-                        artifact_id, revision_id, content, attachments_json, outbound_scope_json,
+                        artifact_id, revision_id, content, model_id, reasoning_effort,
+                        attachments_json, outbound_scope_json,
                         status, is_background_late, is_simulated, created_at
-                    ) VALUES (?, ?, ?, ?, ?, 'system_background', ?, ?, ?, '[]', '{}', 'background_late', 1, 1, ?)
+                    ) VALUES (?, ?, ?, ?, ?, 'system_background', ?, ?, ?, ?, ?, '[]', '{}', 'background_late', 1, 1, ?)
                     """,
                     (
                         f"msg_{uuid.uuid4().hex[:10]}",
@@ -473,6 +491,8 @@ def build_router(
                         body.artifact_id,
                         body.revision_id,
                         bg,
+                        sim["model_id"],
+                        sim["reasoning_effort"],
                         utc_now_iso(),
                     ),
                 )
@@ -480,6 +500,8 @@ def build_router(
         return {
             "ok": True,
             "run_id": sim["run_id"],
+            "model_id": sim["model_id"],
+            "reasoning_effort": sim["reasoning_effort"],
             "is_simulated": True,
             "reply_status": reply_status,
             "chat": get_agent_chat(task_id, agent_id),

@@ -11,7 +11,8 @@
       "args": ["app-server"],
       "runtime_cwd": null,
       "model_id": "gpt-5-codex",
-      "available_models": ["gpt-5-codex", "o4-mini"],
+      "available_models": ["gpt-5-codex", "gpt-5.4", "o4-mini"],
+      "reasoning_effort": "high",
       "outbound_policy": {
         "allow_external_send": false,
         "allowed_materials": ["synthetic_demo_only"],
@@ -27,7 +28,8 @@
       "args": ["acp"],
       "runtime_cwd": null,
       "model_id": "gemini-neon",
-      "available_models": ["gemini-neon", "gemini-carbon"],
+      "available_models": ["gemini-neon", "gemini-carbon", "gemini-helium"],
+      "reasoning_effort": "high",
       "outbound_policy": {
         "allow_external_send": false,
         "allowed_materials": ["synthetic_demo_only"],
@@ -44,6 +46,7 @@
       "runtime_cwd": "",
       "model_id": "deepseek-reasoner",
       "available_models": ["deepseek-reasoner", "deepseek-chat"],
+      "reasoning_effort": "high",
       "outbound_policy": {
         "allow_external_send": false,
         "allowed_materials": ["numeric_and_text_only"],
@@ -59,7 +62,8 @@
       "args": ["acp"],
       "runtime_cwd": null,
       "model_id": "kimi-k2",
-      "available_models": ["kimi-k2", "kimi-k2-vision"],
+      "available_models": ["kimi-k2", "kimi-k2-vision", "kimi-k2-thinking"],
+      "reasoning_effort": "medium",
       "outbound_policy": {
         "allow_external_send": false,
         "allowed_materials": ["synthetic_demo_only"],

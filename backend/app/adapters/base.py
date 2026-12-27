@@ -56,6 +56,7 @@ class AgentProfileConfig:
     config_source: str
     model_id: str
     available_models: list[str]
+    reasoning_effort: str = "medium"
     outbound_policy: dict[str, Any] = field(default_factory=dict)
     is_simulated: bool = False
 
@@ -82,6 +83,7 @@ class SessionHandle:
     workspace: str
     model_id: str
     policy: dict[str, Any]
+    reasoning_effort: str = "medium"
     active_run_id: str | None = None
     closed: bool = False
 
@@ -110,6 +112,14 @@ class AgentAdapter(ABC):
     @abstractmethod
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
         """Return declared capability sample for this adapter and model."""
+
+    def supported_efforts(self, model_id: str | None = None) -> list[str]:
+        """Return allowed reasoning/thinking effort levels for the given model."""
+        return ["low", "medium", "high"]
+
+    def default_effort(self, model_id: str | None = None) -> str:
+        efforts = self.supported_efforts(model_id)
+        return "medium" if "medium" in efforts else efforts[0]
 
     @abstractmethod
     def probe(self, profile: AgentProfileConfig) -> ProbeResult:

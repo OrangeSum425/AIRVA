@@ -203,6 +203,7 @@ export interface AgentRunData {
   transport: string;
   actual_program_version?: string | null;
   actual_model?: string | null;
+  actual_reasoning_effort?: string | null;
   status: string;
   is_simulated: boolean;
   started_at: string;
@@ -313,6 +314,9 @@ export interface AgentProfile {
   config_source: string;
   model_id: string;
   available_models: string[];
+  reasoning_effort: string;
+  supported_efforts: string[];
+  supported_efforts_by_model: Record<string, string[]>;
   capabilities: {
     protocol_support: Record<string, boolean>;
     model_available: Record<string, boolean>;
@@ -341,6 +345,8 @@ export interface ChatMessage {
   artifact_id?: string | null;
   revision_id?: string | null;
   content: string;
+  model_id?: string | null;
+  reasoning_effort?: string | null;
   attachments: Array<Record<string, unknown>>;
   outbound_scope: Record<string, unknown>;
   status: string;
@@ -360,4 +366,5 @@ export interface UIPersistedState {
   left_width?: number;
   right_width?: number;
   worklog_open?: boolean;
+  active_agent_id?: string;
 }

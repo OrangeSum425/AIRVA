@@ -40,10 +40,21 @@ class CodexAppServerAdapter(AgentAdapter):
             issues.append("Codex App Server 建议包含 'app-server' 启动参数")
         if not profile.model_id:
             issues.append("未选择模型 ID")
+        allowed = self.supported_efforts(profile.model_id)
+        if profile.reasoning_effort and profile.reasoning_effort not in allowed:
+            issues.append(f"所选思考强度 '{profile.reasoning_effort}' 不受模型 '{profile.model_id}' 支持（可选：{allowed}）")
         return issues
 
+    def supported_efforts(self, model_id: str | None = None) -> list[str]:
+        if (model_id or "gpt-5-codex") == "o4-mini":
+            return ["low", "medium", "high"]
+        return ["low", "medium", "high", "xhigh"]
+
+    def default_effort(self, model_id: str | None = None) -> str:
+        return "medium" if (model_id or "") == "o4-mini" else "high"
+
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
-        vision_models = {"gpt-5-codex", "gpt-5", "o4-mini"}
+        vision_models = {"gpt-5-codex", "gpt-5.4", "gpt-5", "o4-mini"}
         return CapabilityMatrix(
             protocol_support={
                 "vision": True,

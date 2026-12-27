@@ -183,12 +183,16 @@ export const api = {
       artifact_id: string;
       revision_id: string;
       prompt?: string;
+      model_id?: string;
+      reasoning_effort?: string;
     }
   ) {
     return request<{
       ok: boolean;
       simulation: {
         agent_id: string;
+        model_id: string;
+        reasoning_effort: string;
         scenario: string;
         run_id: string;
         session_id: string;
@@ -219,6 +223,8 @@ export const api = {
       content: string;
       artifact_id?: string;
       revision_id?: string;
+      model_id?: string;
+      reasoning_effort?: string;
       attachments?: Array<Record<string, unknown>>;
       outbound_scope?: Record<string, unknown>;
       scenario?: 'normal' | 'permission_denied' | 'no_vision' | 'missing_auth';
@@ -227,6 +233,8 @@ export const api = {
     return request<{
       ok: boolean;
       run_id: string;
+      model_id: string;
+      reasoning_effort: string;
       is_simulated: boolean;
       reply_status: string;
       chat: {

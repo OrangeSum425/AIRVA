@@ -39,6 +39,7 @@ class AgentRegistry:
             config_source=row["config_source"],
             model_id=row["model_id"],
             available_models=json.loads(row["available_models_json"]),
+            reasoning_effort=row["reasoning_effort"] if "reasoning_effort" in row.keys() else "medium",
             outbound_policy=json.loads(row["outbound_policy_json"]),
             is_simulated=bool(row["is_simulated"]),
         )
@@ -53,6 +54,11 @@ class AgentRegistry:
         if caps:
             # Ensure newly selected model vision flag stays accurate without faking verified status
             model_caps["selected_model_vision"] = caps.model_available["selected_model_vision"]
+        supported_efforts = adapter.supported_efforts(cfg.model_id) if adapter else ["low", "medium", "high"]
+        supported_efforts_by_model = {
+            m: (adapter.supported_efforts(m) if adapter else ["low", "medium", "high"])
+            for m in cfg.available_models
+        }
         return {
             "id": row["id"],
             "display_name": row["display_name"],
@@ -64,6 +70,9 @@ class AgentRegistry:
             "config_source": row["config_source"],
             "model_id": row["model_id"],
             "available_models": json.loads(row["available_models_json"]),
+            "reasoning_effort": cfg.reasoning_effort,
+            "supported_efforts": supported_efforts,
+            "supported_efforts_by_model": supported_efforts_by_model,
             "capabilities": {
                 "protocol_support": proto_caps,
                 "model_available": model_caps,
@@ -104,6 +113,8 @@ class AgentRegistry:
             role_default = updates.get("role_default", row["role_default"])
             outbound_policy = updates.get("outbound_policy", json.loads(row["outbound_policy_json"]))
             available_models = json.loads(row["available_models_json"])
+            explicit_effort = "reasoning_effort" in updates
+            reasoning_effort = updates.get("reasoning_effort", row["reasoning_effort"])
 
             if role_default not in {"author", "reviewer", "extra_reviewer"}:
                 raise ValueError(f"非法角色配置: {role_default}")
@@ -115,12 +126,23 @@ class AgentRegistry:
                 )
 
             adapter = self.adapters[agent_id]
+            allowed_efforts = adapter.supported_efforts(model_id)
+            if explicit_effort:
+                if reasoning_effort not in allowed_efforts:
+                    raise ValueError(
+                        f"模型 '{model_id}' 不支持思考强度 '{reasoning_effort}'（可选：{allowed_efforts}），禁止静默降档。"
+                    )
+            elif reasoning_effort not in allowed_efforts:
+                # When switching ONLY model_id and old effort isn't valid on the new model, use new model's declared default
+                reasoning_effort = adapter.default_effort(model_id)
+
             caps = adapter.capability_sample(model_id)
 
             conn.execute(
                 """
                 UPDATE agent_profiles
                 SET executable = ?, args_json = ?, runtime_cwd = ?, model_id = ?,
+                    reasoning_effort = ?, supported_efforts_json = ?,
                     role_default = ?, outbound_policy_json = ?, config_source = 'local_user_override',
                     model_capabilities_json = ?, updated_at = ?
                 WHERE id = ?
@@ -130,6 +152,8 @@ class AgentRegistry:
                     json.dumps(list(args) if isinstance(args, list) else [], ensure_ascii=False),
                     runtime_cwd if runtime_cwd is not None else None,
                     str(model_id or "").strip(),
+                    str(reasoning_effort),
+                    json.dumps(allowed_efforts, ensure_ascii=False),
                     role_default,
                     json.dumps(outbound_policy, ensure_ascii=False),
                     json.dumps(caps.model_available, ensure_ascii=False),
@@ -192,6 +216,8 @@ class AgentRegistry:
         artifact_id: str = "N2",
         revision_id: str = "rev_n2_v1",
         prompt_text: str = "",
+        model_id: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         """Run T09 deterministic replay scenario for any of the 4 providers without faking real status."""
         if agent_id not in {"codex", "antigravity", "deepseek", "kimi", "replay"}:
@@ -204,6 +230,22 @@ class AgentRegistry:
             if not row:
                 raise KeyError(f"未找到 Agent: {agent_id}")
             cfg = self._row_to_config(row)
+            adapter = self.adapters[agent_id]
+
+            effective_model = model_id or cfg.model_id
+            if cfg.available_models and effective_model not in cfg.available_models:
+                raise ValueError(
+                    f"模型 '{effective_model}' 不在 {agent_id} 的可用选项 {cfg.available_models} 中，禁止静默换模型。"
+                )
+            allowed_efforts = adapter.supported_efforts(effective_model)
+            effective_effort = reasoning_effort or cfg.reasoning_effort
+            if effective_effort not in allowed_efforts:
+                raise ValueError(
+                    f"模型 '{effective_model}' 不支持思考强度 '{effective_effort}'（可选：{allowed_efforts}），禁止静默降档。"
+                )
+
+            cfg.model_id = effective_model
+            cfg.reasoning_effort = effective_effort
 
             # NOTE: Replay NEVER updates real probe_status to online!
             session = self.replay.open(
@@ -219,6 +261,8 @@ class AgentRegistry:
                     "artifact_id": artifact_id,
                     "revision_id": revision_id,
                     "prompt": prompt_text,
+                    "model_id": effective_model,
+                    "reasoning_effort": effective_effort,
                 },
             )
             norm_events = self.replay.events(session, 0)
@@ -228,8 +272,9 @@ class AgentRegistry:
                 """
                 INSERT INTO agent_runs (
                     id, task_id, agent_profile_id, session_id, bound_role, transport,
-                    actual_program_version, actual_model, capabilities_snapshot_json, status, is_simulated, started_at, ended_at
-                ) VALUES (?, ?, ?, ?, ?, 'replay', 'replay-m0.1', ?, ?, ?, 1, ?, ?)
+                    actual_program_version, actual_model, actual_reasoning_effort,
+                    capabilities_snapshot_json, status, is_simulated, started_at, ended_at
+                ) VALUES (?, ?, ?, ?, ?, 'replay', 'replay-m0.1', ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     run_id,
@@ -237,8 +282,9 @@ class AgentRegistry:
                     agent_id,
                     session.session_id,
                     cfg.role_default,
-                    f"{cfg.model_id} [模拟]",
-                    json.dumps(self.adapters[agent_id].capability_sample(cfg.model_id).to_dict(), ensure_ascii=False),
+                    f"{effective_model} [模拟]",
+                    effective_effort,
+                    json.dumps(adapter.capability_sample(effective_model).to_dict(), ensure_ascii=False),
                     "completed" if scenario == "normal" else "failed",
                     now,
                     now,
@@ -253,6 +299,8 @@ class AgentRegistry:
                     ev.event_type,
                     {
                         **ev.payload,
+                        "model_id": effective_model,
+                        "reasoning_effort": effective_effort,
                         "is_background_late": ev.is_background_late,
                         "simulated_notice": "模拟回放事件（不记作实测在线）",
                     },
@@ -264,6 +312,8 @@ class AgentRegistry:
 
             return {
                 "agent_id": agent_id,
+                "model_id": effective_model,
+                "reasoning_effort": effective_effort,
                 "scenario": scenario,
                 "run_id": run_id,
                 "session_id": session.session_id,

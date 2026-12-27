@@ -111,7 +111,9 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 None,
                 "config/agents.template.json",
                 "gpt-5-codex",
-                json.dumps(["gpt-5-codex", "o4-mini"]),
+                json.dumps(["gpt-5-codex", "gpt-5.4", "o4-mini"]),
+                "high",
+                json.dumps(["low", "medium", "high", "xhigh"]),
                 json.dumps(
                     {
                         "vision": True,
@@ -143,7 +145,9 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 None,
                 "config/agents.template.json",
                 "gemini-neon",
-                json.dumps(["gemini-neon", "gemini-carbon"]),
+                json.dumps(["gemini-neon", "gemini-carbon", "gemini-helium"]),
+                "high",
+                json.dumps(["low", "medium", "high", "xhigh"]),
                 json.dumps(
                     {
                         "vision": True,
@@ -176,6 +180,8 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 "config/agents.template.json",
                 "deepseek-reasoner",
                 json.dumps(["deepseek-reasoner", "deepseek-chat"]),
+                "high",
+                json.dumps(["medium", "high"]),
                 json.dumps(
                     {
                         "vision": False,
@@ -207,7 +213,9 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 None,
                 "config/agents.template.json",
                 "kimi-k2",
-                json.dumps(["kimi-k2", "kimi-k2-vision"]),
+                json.dumps(["kimi-k2", "kimi-k2-vision", "kimi-k2-thinking"]),
+                "medium",
+                json.dumps(["off", "low", "medium"]),
                 json.dumps(
                     {
                         "vision": True,
@@ -240,6 +248,8 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 "builtin",
                 "deterministic-replay-v1",
                 json.dumps(["deterministic-replay-v1"]),
+                "medium",
+                json.dumps(["low", "medium", "high"]),
                 json.dumps(
                     {
                         "vision": True,
@@ -267,10 +277,11 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 """
                 INSERT INTO agent_profiles (
                     id, display_name, transport, role_default, executable, args_json, runtime_cwd,
-                    config_source, model_id, available_models_json, protocol_capabilities_json,
+                    config_source, model_id, available_models_json, reasoning_effort, supported_efforts_json,
+                    protocol_capabilities_json,
                     model_capabilities_json, verified_isolation, probe_status, probe_version,
                     probe_message, outbound_policy_json, is_simulated, notes, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (*p, now),
             )
@@ -280,10 +291,10 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
             """
             INSERT INTO agent_runs (
                 id, task_id, agent_profile_id, session_id, bound_role, transport,
-                actual_program_version, actual_model, capabilities_snapshot_json, status, is_simulated, started_at
+                actual_program_version, actual_model, actual_reasoning_effort, capabilities_snapshot_json, status, is_simulated, started_at
             ) VALUES
-            ('run_author_sim_1', 'task-demo-01', 'antigravity', 'sess_author_sim_1', 'author', 'replay', 'replay-m0.1', 'gemini-neon (sim)', '{}', 'active', 1, ?),
-            ('run_reviewer_sim_1', 'task-demo-01', 'codex', 'sess_reviewer_sim_1', 'reviewer', 'replay', 'replay-m0.1', 'gpt-5-codex (sim)', '{}', 'active', 1, ?)
+            ('run_author_sim_1', 'task-demo-01', 'antigravity', 'sess_author_sim_1', 'author', 'replay', 'replay-m0.1', 'gemini-neon (sim)', 'high', '{}', 'active', 1, ?),
+            ('run_reviewer_sim_1', 'task-demo-01', 'codex', 'sess_reviewer_sim_1', 'reviewer', 'replay', 'replay-m0.1', 'gpt-5-codex (sim)', 'high', '{}', 'active', 1, ?)
             """,
             (now, now),
         )

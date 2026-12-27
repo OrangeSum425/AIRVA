@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { AgentProfile, EventData } from '../types/workbench';
+import { formatEffortLabel } from './ModelEffortBar';
 
 interface SettingsAgentsViewProps {
   taskId: string;
@@ -45,6 +46,7 @@ export function SettingsAgentsView({
         argsStr: string;
         runtime_cwd: string;
         model_id: string;
+        reasoning_effort: string;
         role_default: 'author' | 'reviewer' | 'extra_reviewer';
         allow_external_send: boolean;
       }
@@ -60,6 +62,7 @@ export function SettingsAgentsView({
         argsStr: ag.args.join(' '),
         runtime_cwd: ag.runtime_cwd || '',
         model_id: ag.model_id,
+        reasoning_effort: ag.reasoning_effort,
         role_default: ag.role_default,
         allow_external_send: Boolean(ag.outbound_policy.allow_external_send),
       }
@@ -73,12 +76,20 @@ export function SettingsAgentsView({
       argsStr: string;
       runtime_cwd: string;
       model_id: string;
+      reasoning_effort: string;
       role_default: 'author' | 'reviewer' | 'extra_reviewer';
       allow_external_send: boolean;
     }>
   ) => {
     const current = getDraft(ag);
-    setDrafts((prev) => ({ ...prev, [ag.id]: { ...current, ...patch } }));
+    const merged = { ...current, ...patch };
+    if (patch.model_id) {
+      const allowed = ag.supported_efforts_by_model?.[patch.model_id] || ag.supported_efforts || ['medium'];
+      if (!allowed.includes(merged.reasoning_effort)) {
+        merged.reasoning_effort = allowed[allowed.length - 1] || allowed[0];
+      }
+    }
+    setDrafts((prev) => ({ ...prev, [ag.id]: merged }));
   };
 
   const handleSave = async (ag: AgentProfile) => {
@@ -90,6 +101,7 @@ export function SettingsAgentsView({
         args: d.argsStr.trim() ? d.argsStr.trim().split(/\s+/) : [],
         runtime_cwd: d.runtime_cwd.trim() || null,
         model_id: d.model_id,
+        reasoning_effort: d.reasoning_effort,
         role_default: d.role_default,
         outbound_policy: {
           ...ag.outbound_policy,
@@ -97,7 +109,7 @@ export function SettingsAgentsView({
         },
       });
       await onRefreshAgents();
-      onToast(`${ag.display_name} 配置已保存（本地隔离配置，未写入凭据）`);
+      onToast(`${ag.display_name} 配置已保存（模型 ${d.model_id} · 思考强度 ${formatEffortLabel(d.reasoning_effort)}）`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存配置失败');
     } finally {
@@ -242,6 +254,7 @@ export function SettingsAgentsView({
 
               {/* Editable Runtime & Role Config */}
               {!ag.is_simulated && (
+                <>
                 <div className="grid-3">
                   <div>
                     <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>可执行程序</label>
@@ -306,17 +319,37 @@ export function SettingsAgentsView({
                       ))}
                     </select>
                   </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={d.allow_external_send}
-                        onChange={(e) => patchDraft(ag, { allow_external_send: e.target.checked })}
-                      />
-                      允许向外部模型发送授权材料（默认关闭）
+                  <div>
+                    <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      思考强度（按所选模型支持档位）
                     </label>
+                    <select
+                      className="select-clean"
+                      style={{ marginTop: 3, width: '100%' }}
+                      value={d.reasoning_effort}
+                      onChange={(e) => patchDraft(ag, { reasoning_effort: e.target.value })}
+                    >
+                      {(ag.supported_efforts_by_model?.[d.model_id] || ag.supported_efforts || ['medium']).map(
+                        (ef) => (
+                          <option key={ef} value={ef}>
+                            {formatEffortLabel(ef)} ({ef})
+                          </option>
+                        )
+                      )}
+                    </select>
                   </div>
                 </div>
+                <div style={{ marginTop: -2 }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={d.allow_external_send}
+                      onChange={(e) => patchDraft(ag, { allow_external_send: e.target.checked })}
+                    />
+                    允许向外部模型发送授权材料（默认关闭）
+                  </label>
+                </div>
+                </>
               )}
 
               {/* 3-Layer Capability Matrix (Protocol / Selected Model / Verified Isolation) */}

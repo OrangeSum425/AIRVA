@@ -89,6 +89,8 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     config_source TEXT NOT NULL DEFAULT 'template',
     model_id TEXT NOT NULL DEFAULT '',
     available_models_json TEXT NOT NULL DEFAULT '[]',
+    reasoning_effort TEXT NOT NULL DEFAULT 'medium',
+    supported_efforts_json TEXT NOT NULL DEFAULT '["low","medium","high"]',
     protocol_capabilities_json TEXT NOT NULL DEFAULT '{}',
     model_capabilities_json TEXT NOT NULL DEFAULT '{}',
     verified_isolation INTEGER NOT NULL DEFAULT 0,
@@ -110,6 +112,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     transport TEXT NOT NULL,
     actual_program_version TEXT,
     actual_model TEXT,
+    actual_reasoning_effort TEXT,
     capabilities_snapshot_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'active',
     is_simulated INTEGER NOT NULL DEFAULT 1,
@@ -293,6 +296,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     artifact_id TEXT,
     revision_id TEXT,
     content TEXT NOT NULL,
+    model_id TEXT,
+    reasoning_effort TEXT,
     attachments_json TEXT NOT NULL DEFAULT '[]',
     outbound_scope_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'delivered',
@@ -352,6 +357,20 @@ class Database:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA_SQL)
+            # Safe idempotent column migrations for existing local SQLite databases
+            migrations = [
+                ("agent_profiles", "reasoning_effort", "TEXT NOT NULL DEFAULT 'medium'"),
+                ("agent_profiles", "supported_efforts_json", "TEXT NOT NULL DEFAULT '[\"low\",\"medium\",\"high\"]'"),
+                ("agent_runs", "actual_reasoning_effort", "TEXT"),
+                ("chat_messages", "model_id", "TEXT"),
+                ("chat_messages", "reasoning_effort", "TEXT"),
+            ]
+            for table, col, ddl in migrations:
+                existing_cols = {
+                    r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
             conn.commit()
         finally:
             conn.close()

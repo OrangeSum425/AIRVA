@@ -21,6 +21,7 @@ import { FigureViewer } from './components/FigureViewer';
 import { FindingModal } from './components/FindingModal';
 import { HistoryView } from './components/HistoryView';
 import { InspectorPanel } from './components/InspectorPanel';
+import { ModelEffortPopover } from './components/ModelEffortBar';
 import { SettingsAgentsView } from './components/SettingsAgentsView';
 import { WorklogDrawer } from './components/WorklogDrawer';
 import type {
@@ -49,6 +50,7 @@ export function App() {
   const [leftWidth, setLeftWidth] = useState<number>(216);
   const [rightWidth, setRightWidth] = useState<number>(340);
   const [worklogOpen, setWorklogOpen] = useState<boolean>(false);
+  const [activeAgentId, setActiveAgentId] = useState<string>('codex');
 
   // Ephemeral UI state
   const [isNarrow, setIsNarrow] = useState<boolean>(window.innerWidth < 1100);
@@ -104,6 +106,9 @@ export function App() {
         if (typeof ui.left_width === 'number') setLeftWidth(Math.max(176, Math.min(320, ui.left_width)));
         if (typeof ui.right_width === 'number') setRightWidth(Math.max(280, Math.min(480, ui.right_width)));
         if (typeof ui.worklog_open === 'boolean') setWorklogOpen(ui.worklog_open);
+        if (typeof ui.active_agent_id === 'string' && ui.active_agent_id) {
+          setActiveAgentId(ui.active_agent_id);
+        }
 
         const [st] = await Promise.all([refreshTask(tid), refreshAgents()]);
         if (!alive) return;
@@ -373,6 +378,11 @@ export function App() {
     persistUi({ active_tab: tab });
   };
 
+  const handleSelectActiveAgent = (agentId: string) => {
+    setActiveAgentId(agentId);
+    persistUi({ active_agent_id: agentId });
+  };
+
   const handleToggleTheme = () => {
     const next: ThemeMode = theme === 'light' ? 'dark' : 'light';
     setTheme(next);
@@ -530,6 +540,14 @@ export function App() {
         </nav>
 
         <div className="topbar-right">
+          {/* Codex-style Model & Reasoning Effort Quick Switcher */}
+          <ModelEffortPopover
+            agents={agents}
+            activeAgentId={activeAgentId}
+            onSelectAgent={handleSelectActiveAgent}
+            onAgentsUpdated={refreshAgents}
+            onToast={showToast}
+          />
           {/* Persistent Replay Mode Marker (never masquerading as online!) */}
           <span className="pill pill-sim" data-testid="replay-mode-badge" title={taskState.mode_notice}>
             模拟回放
@@ -821,8 +839,11 @@ export function App() {
           taskId={taskId}
           taskTitle={taskState.task.title}
           agents={agents}
+          activeAgentId={activeAgentId}
+          onSelectAgent={handleSelectActiveAgent}
           currentArtifact={currentArtifact}
           currentRevision={currentRevision}
+          onRefreshAgents={refreshAgents}
           onRefreshTask={async () => {
             await refreshTask();
           }}

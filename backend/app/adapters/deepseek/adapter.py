@@ -24,7 +24,18 @@ class DeepSeekHarnessACPAdapter(SharedACPAdapter):
             issues.append("未配置 DeepSeek Harness 运行程序目录 runtime_cwd（可独立于任务授权目录）")
         if not profile.model_id:
             issues.append("未配置 DeepSeek 模型 ID")
+        allowed = self.supported_efforts(profile.model_id)
+        if profile.reasoning_effort and profile.reasoning_effort not in allowed:
+            issues.append(f"所选思考强度 '{profile.reasoning_effort}' 不受模型 '{profile.model_id}' 支持（可选：{allowed}）")
         return issues
+
+    def supported_efforts(self, model_id: str | None = None) -> list[str]:
+        if (model_id or "deepseek-reasoner") == "deepseek-chat":
+            return ["off"]
+        return ["medium", "high"]
+
+    def default_effort(self, model_id: str | None = None) -> str:
+        return "off" if (model_id or "") == "deepseek-chat" else "high"
 
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
         return CapabilityMatrix(

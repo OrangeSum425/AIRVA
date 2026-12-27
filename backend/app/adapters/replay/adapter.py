@@ -82,6 +82,7 @@ class ReplayAdapter(AgentAdapter):
             role=role,
             workspace=workspace,
             model_id=f"{profile.model_id} [模拟]",
+            reasoning_effort=profile.reasoning_effort,
             policy=policy,
         )
         self._sessions[sid] = handle
@@ -111,6 +112,8 @@ class ReplayAdapter(AgentAdapter):
             artifact_id=artifact_id,
             revision_id=revision_id,
             prompt_text=prompt_text,
+            model_id=str(request.get("model_id") or session_handle.model_id),
+            reasoning_effort=str(request.get("reasoning_effort") or session_handle.reasoning_effort),
         )
         self._events.setdefault(session_handle.session_id, []).extend(emitted)
         session_handle.active_run_id = None
@@ -127,6 +130,8 @@ class ReplayAdapter(AgentAdapter):
         artifact_id: str,
         revision_id: str,
         prompt_text: str = "",
+        model_id: str = "",
+        reasoning_effort: str = "medium",
     ) -> list[NormalizedAdapterEvent]:
         if scenario not in VALID_REPLAY_SCENARIOS:
             raise ValueError(f"不支持的回放场景: {scenario}")
@@ -143,8 +148,10 @@ class ReplayAdapter(AgentAdapter):
                     payload={
                         "simulated": True,
                         "adapter": target_agent,
+                        "model_id": model_id,
+                        "reasoning_effort": reasoning_effort,
                         "scenario": "normal",
-                        "title": f"[{target_agent} · 模拟回放] 读取 {artifact_id}/{revision_id} 结构化证据",
+                        "title": f"[{target_agent} · {model_id} · 思考:{reasoning_effort} · 模拟回放] 读取 {artifact_id}/{revision_id} 结构化证据",
                         "detail": "离线回放模式：不调用真实模型，不保存任何内部思维链。",
                     },
                 )
@@ -164,7 +171,7 @@ class ReplayAdapter(AgentAdapter):
                 )
             )
             answer_text = (
-                f"【模拟回放 · {target_agent}】已针对图件 {artifact_id}（版本 {revision_id}）完成核对。"
+                f"【模拟回放 · {target_agent} | {model_id} | 思考强度: {reasoning_effort}】已针对图件 {artifact_id}（版本 {revision_id}）完成核对。"
                 + (f"针对提问“{prompt_text}”：" if prompt_text else "")
                 + "请以右侧“正式输出”与独立复算面板为准；对话回复不会自动覆写正式结论。"
             )
@@ -177,6 +184,8 @@ class ReplayAdapter(AgentAdapter):
                     payload={
                         "simulated": True,
                         "adapter": target_agent,
+                        "model_id": model_id,
+                        "reasoning_effort": reasoning_effort,
                         "scenario": "normal",
                         "artifact_id": artifact_id,
                         "revision_id": revision_id,

@@ -25,10 +25,21 @@ class AntigravityACPAdapter(SharedACPAdapter):
             issues.append("未指定首选模型（建议 Neon 系列，且禁止静默回退其他模型）")
         elif profile.available_models and profile.model_id not in profile.available_models:
             issues.append(f"所选模型 '{profile.model_id}' 不在当前声明可用列表 {profile.available_models} 中（禁止静默换模型）")
+        allowed = self.supported_efforts(profile.model_id)
+        if profile.reasoning_effort and profile.reasoning_effort not in allowed:
+            issues.append(f"所选思考强度 '{profile.reasoning_effort}' 不受模型 '{profile.model_id}' 支持（可选：{allowed}）")
         return issues
 
+    def supported_efforts(self, model_id: str | None = None) -> list[str]:
+        if (model_id or "gemini-neon") == "gemini-carbon":
+            return ["low", "medium", "high"]
+        return ["low", "medium", "high", "xhigh"]
+
+    def default_effort(self, model_id: str | None = None) -> str:
+        return "high" if (model_id or "gemini-neon") == "gemini-neon" else "medium"
+
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
-        vision_models = {"gemini-neon", "gemini-carbon"}
+        vision_models = {"gemini-neon", "gemini-carbon", "gemini-helium"}
         return CapabilityMatrix(
             protocol_support={
                 "vision": True,

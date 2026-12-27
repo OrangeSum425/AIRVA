@@ -1,21 +1,27 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
+  Brain,
+  Cpu,
   Paperclip,
   RotateCcw,
   Send,
   ShieldCheck,
   Square,
-  AlertTriangle,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { AgentProfile, ArtifactData, ChatMessage, RevisionData } from '../types/workbench';
+import { formatEffortLabel } from './ModelEffortBar';
 
 interface ChatViewProps {
   taskId: string;
   taskTitle: string;
   agents: AgentProfile[];
+  activeAgentId: string;
+  onSelectAgent: (agentId: string) => void;
   currentArtifact: ArtifactData;
   currentRevision: RevisionData;
+  onRefreshAgents: () => Promise<void>;
   onRefreshTask: () => Promise<void>;
   onToast: (msg: string) => void;
 }
@@ -24,21 +30,66 @@ export function ChatView({
   taskId,
   taskTitle,
   agents,
+  activeAgentId,
+  onSelectAgent,
   currentArtifact,
   currentRevision,
+  onRefreshAgents,
   onRefreshTask,
   onToast,
 }: ChatViewProps) {
   const selectableAgents = agents.filter((a) => a.id !== 'replay');
-  const [selectedAgentId, setSelectedAgentId] = useState<string>(selectableAgents[0]?.id || 'codex');
+  const selectedAgentId = selectableAgents.some((a) => a.id === activeAgentId)
+    ? activeAgentId
+    : selectableAgents[0]?.id || 'codex';
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [attachCurrentFig, setAttachCurrentFig] = useState(true);
   const [scenario, setScenario] = useState<'normal' | 'permission_denied' | 'no_vision' | 'missing_auth'>('normal');
   const [sending, setSending] = useState(false);
+  const [switchingCfg, setSwitchingCfg] = useState(false);
   const [lastPrompt, setLastPrompt] = useState('');
 
   const activeAgent = selectableAgents.find((a) => a.id === selectedAgentId) || selectableAgents[0];
+  const allowedEfforts =
+    activeAgent?.supported_efforts_by_model?.[activeAgent.model_id] ||
+    activeAgent?.supported_efforts ||
+    ['low', 'medium', 'high'];
+
+  const handleQuickModelChange = async (nextModel: string) => {
+    if (!activeAgent) return;
+    setSwitchingCfg(true);
+    try {
+      const nextEfforts = activeAgent.supported_efforts_by_model?.[nextModel] || ['medium'];
+      const nextEffort = nextEfforts.includes(activeAgent.reasoning_effort)
+        ? activeAgent.reasoning_effort
+        : nextEfforts[nextEfforts.length - 1] || nextEfforts[0];
+      await api.updateAgentConfig(activeAgent.id, {
+        model_id: nextModel,
+        reasoning_effort: nextEffort,
+      });
+      await onRefreshAgents();
+      onToast(`${activeAgent.display_name} 模型已切换为 ${nextModel}（思考强度：${formatEffortLabel(nextEffort)}）`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '切换模型失败');
+    } finally {
+      setSwitchingCfg(false);
+    }
+  };
+
+  const handleQuickEffortChange = async (nextEffort: string) => {
+    if (!activeAgent || nextEffort === activeAgent.reasoning_effort) return;
+    setSwitchingCfg(true);
+    try {
+      await api.updateAgentConfig(activeAgent.id, { reasoning_effort: nextEffort });
+      await onRefreshAgents();
+      onToast(`${activeAgent.display_name} 思考强度已切换为：${formatEffortLabel(nextEffort)}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '切换思考强度失败');
+    } finally {
+      setSwitchingCfg(false);
+    }
+  };
 
   const loadChat = async (agentId: string) => {
     try {
@@ -75,6 +126,8 @@ export function ChatView({
         content: text,
         artifact_id: currentArtifact.id,
         revision_id: currentRevision.id,
+        model_id: activeAgent.model_id,
+        reasoning_effort: activeAgent.reasoning_effort,
         attachments,
         outbound_scope: {
           allow_external_send: false,
@@ -112,13 +165,16 @@ export function ChatView({
               type="button"
               className={`artifact-item ${active ? 'active' : ''}`}
               style={{ paddingLeft: 10, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}
-              onClick={() => setSelectedAgentId(ag.id)}
+              onClick={() => onSelectAgent(ag.id)}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
                 <span style={{ fontWeight: 600, fontSize: 13 }}>{ag.display_name}</span>
                 <span className="pill pill-sim" style={{ fontSize: 10 }}>
                   模拟
                 </span>
+              </div>
+              <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                {ag.model_id} · 思考:{formatEffortLabel(ag.reasoning_effort)}
               </div>
               <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
                 <span className="pill" style={{ fontSize: 10.5 }}>
@@ -164,9 +220,13 @@ export function ChatView({
             gap: 8,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <strong>{activeAgent?.display_name}</strong>
             <span className="pill mono">{activeAgent?.model_id}</span>
+            <span className="pill pill-accent">
+              <Brain size={11} />
+              思考：{formatEffortLabel(activeAgent?.reasoning_effort)}
+            </span>
             <span className="pill pill-sim">M0 离线模拟回放</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--text-muted)' }}>
@@ -220,7 +280,9 @@ export function ChatView({
                       : `${activeAgent?.display_name} [模拟]`}
                   </span>
                   <span className="mono">
-                    {m.artifact_id ? `${m.artifact_id}/${m.revision_id}` : ''} · {m.created_at.slice(11, 19)}
+                    {m.model_id ? `${m.model_id}` : ''}
+                    {m.reasoning_effort ? ` · 思考:${formatEffortLabel(m.reasoning_effort)}` : ''}
+                    {m.artifact_id ? ` · ${m.artifact_id}/${m.revision_id}` : ''} · {m.created_at.slice(11, 19)}
                   </span>
                 </div>
                 <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
@@ -267,18 +329,68 @@ export function ChatView({
               </label>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>模拟回放场景：</span>
-              <select
-                className="select-clean"
-                value={scenario}
-                onChange={(e) => setScenario(e.target.value as typeof scenario)}
-              >
-                <option value="normal">正常回放 (normal)</option>
-                <option value="permission_denied">权限受拒 (permission_denied)</option>
-                <option value="no_vision">无读图能力 (no_vision)</option>
-                <option value="missing_auth">缺少登录 (missing_auth)</option>
-              </select>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {/* Inline Codex-style Model & Thinking Effort Switcher */}
+              {activeAgent && (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--text-muted)', fontSize: 11.5 }}>
+                    <Cpu size={12} />
+                    模型
+                  </span>
+                  <select
+                    aria-label="对话模型选择"
+                    data-testid="chat-model-select"
+                    className="select-clean mono"
+                    disabled={switchingCfg}
+                    value={activeAgent.model_id}
+                    onChange={(e) => void handleQuickModelChange(e.target.value)}
+                  >
+                    {activeAgent.available_models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--text-muted)', fontSize: 11.5 }}>
+                    <Brain size={12} />
+                    思考强度
+                  </span>
+                  <div
+                    className="effort-segment"
+                    data-testid="chat-effort-segment"
+                    style={{ gridTemplateColumns: `repeat(${allowedEfforts.length}, auto)` }}
+                  >
+                    {allowedEfforts.map((ef) => (
+                      <button
+                        key={ef}
+                        type="button"
+                        data-testid={`chat-effort-${ef}`}
+                        disabled={switchingCfg}
+                        className={`effort-btn ${activeAgent.reasoning_effort === ef ? 'active' : ''}`}
+                        style={{ padding: '2px 8px' }}
+                        onClick={() => void handleQuickEffortChange(ef)}
+                      >
+                        {formatEffortLabel(ef)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>回放场景：</span>
+                <select
+                  className="select-clean"
+                  value={scenario}
+                  onChange={(e) => setScenario(e.target.value as typeof scenario)}
+                >
+                  <option value="normal">正常回放 (normal)</option>
+                  <option value="permission_denied">权限受拒 (permission_denied)</option>
+                  <option value="no_vision">无读图能力 (no_vision)</option>
+                  <option value="missing_auth">缺少登录 (missing_auth)</option>
+                </select>
+              </div>
             </div>
           </div>
 

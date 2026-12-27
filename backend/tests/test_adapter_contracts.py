@@ -110,3 +110,65 @@ def test_replay_adapter_all_scenarios_marked_simulated():
     assert any(e.is_background_late for e in all_evts)
     assert rep.close(sess) == "closed"
     assert rep.resume(sess) == "unsupported"
+
+
+def test_model_and_reasoning_effort_switching_contract(tmp_path):
+    from fastapi.testclient import TestClient
+    from app.config import LOCAL_SESSION_TOKEN, RuntimePaths
+    from app.main import create_app
+
+    paths = RuntimePaths(tmp_path / "effort_rt")
+    app = create_app(runtime_paths=paths, seed=True)
+    client = TestClient(app)
+    headers = {"X-Workbench-Session": LOCAL_SESSION_TOKEN}
+
+    # 1. Valid switch: Codex gpt-5.4 + xhigh
+    ok = client.put(
+        "/api/agents/codex/config",
+        headers=headers,
+        json={"model_id": "gpt-5.4", "reasoning_effort": "xhigh"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["agent"]["model_id"] == "gpt-5.4"
+    assert ok.json()["agent"]["reasoning_effort"] == "xhigh"
+
+    # 2. Invalid effort for model (o4-mini does NOT support xhigh) -> rejected 400 without silent downgrade!
+    bad = client.put(
+        "/api/agents/codex/config",
+        headers=headers,
+        json={"model_id": "o4-mini", "reasoning_effort": "xhigh"},
+    )
+    assert bad.status_code == 400
+    assert "禁止静默降档" in bad.json()["detail"]
+
+    # 3. Switching ONLY DeepSeek model_id to deepseek-chat auto-aligns to declared default 'off'
+    ds = client.put(
+        "/api/agents/deepseek/config",
+        headers=headers,
+        json={"model_id": "deepseek-chat"},
+    )
+    assert ds.status_code == 200
+    assert ds.json()["agent"]["reasoning_effort"] == "off"
+
+    # 4. Chat message records exact model_id and reasoning_effort and persists across restart
+    chat_res = client.post(
+        "/api/tasks/task-demo-01/chat/codex",
+        headers=headers,
+        json={"content": "请以极高思考强度复核 B0", "artifact_id": "B0", "revision_id": "rev_b0_v1"},
+    )
+    assert chat_res.status_code == 200
+    assert chat_res.json()["model_id"] == "gpt-5.4"
+    assert chat_res.json()["reasoning_effort"] == "xhigh"
+    msgs = chat_res.json()["chat"]["messages"]
+    assert msgs[-1]["model_id"] == "gpt-5.4"
+    assert msgs[-1]["reasoning_effort"] == "xhigh"
+
+    # Restart fresh app instance -> verify model + effort persisted in SQLite
+    app2 = create_app(runtime_paths=paths, seed=True)
+    client2 = TestClient(app2)
+    agents2 = {a["id"]: a for a in client2.get("/api/agents").json()["agents"]}
+    assert agents2["codex"]["model_id"] == "gpt-5.4"
+    assert agents2["codex"]["reasoning_effort"] == "xhigh"
+    assert agents2["deepseek"]["model_id"] == "deepseek-chat"
+    assert agents2["deepseek"]["reasoning_effort"] == "off"
+

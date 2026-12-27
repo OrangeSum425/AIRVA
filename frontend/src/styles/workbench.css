@@ -1112,6 +1112,102 @@ button {
   gap: 8px;
 }
 
+/* Topbar Model & Reasoning Effort Quick Switcher (Codex-style) */
+.model-popover-wrap {
+  position: relative;
+  -webkit-app-region: no-drag;
+}
+
+.model-trigger-btn {
+  gap: 6px;
+  padding: 3px 8px;
+  background: var(--bg-elevated);
+}
+
+.effort-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.model-popover-card {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 312px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  z-index: 60;
+}
+
+.effort-segment {
+  display: grid;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.effort-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.effort-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.effort-btn.active {
+  background: var(--bg-elevated);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.model-option-btn {
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  border-radius: 7px;
+  padding: 6px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  transition: border-color 110ms ease, background 110ms ease;
+}
+
+.model-option-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.model-option-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--text-primary);
+}
+
 /* Toast Notification */
 .toast {
   position: fixed;
