@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "note": "Template only — contains no credentials, tokens, or personal paths. Copy to config/agents.local.json for local overrides.",
+  "agents": [
+    {
+      "id": "codex",
+      "display_name": "Codex",
+      "transport": "codex_app_server",
+      "role_default": "reviewer",
+      "executable": "codex",
+      "args": ["app-server"],
+      "runtime_cwd": null,
+      "model_id": "gpt-5-codex",
+      "available_models": ["gpt-5-codex", "o4-mini"],
+      "outbound_policy": {
+        "allow_external_send": false,
+        "allowed_materials": ["synthetic_demo_only"],
+        "require_explicit_approval": true
+      }
+    },
+    {
+      "id": "antigravity",
+      "display_name": "Neon (Antigravity ACP)",
+      "transport": "acp",
+      "role_default": "author",
+      "executable": "agy",
+      "args": ["acp"],
+      "runtime_cwd": null,
+      "model_id": "gemini-neon",
+      "available_models": ["gemini-neon", "gemini-carbon"],
+      "outbound_policy": {
+        "allow_external_send": false,
+        "allowed_materials": ["synthetic_demo_only"],
+        "require_explicit_approval": true
+      }
+    },
+    {
+      "id": "deepseek",
+      "display_name": "DeepSeek (Harness ACP)",
+      "transport": "acp",
+      "role_default": "extra_reviewer",
+      "executable": "",
+      "args": ["dsh", "--profile", "acp"],
+      "runtime_cwd": "",
+      "model_id": "deepseek-reasoner",
+      "available_models": ["deepseek-reasoner", "deepseek-chat"],
+      "outbound_policy": {
+        "allow_external_send": false,
+        "allowed_materials": ["numeric_and_text_only"],
+        "require_explicit_approval": true
+      }
+    },
+    {
+      "id": "kimi",
+      "display_name": "Kimi (Code CLI ACP)",
+      "transport": "acp",
+      "role_default": "extra_reviewer",
+      "executable": "kimi",
+      "args": ["acp"],
+      "runtime_cwd": null,
+      "model_id": "kimi-k2",
+      "available_models": ["kimi-k2", "kimi-k2-vision"],
+      "outbound_policy": {
+        "allow_external_send": false,
+        "allowed_materials": ["synthetic_demo_only"],
+        "require_explicit_approval": true
+      }
+    }
+  ]
+}

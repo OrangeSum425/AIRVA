@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+backend/.venv/
+.pytest_cache/
+*.egg-info/
+
+# Node / Frontend / Desktop
+node_modules/
+frontend/node_modules/
+frontend/dist/
+desktop/node_modules/
+desktop/dist/
+.vite/
+*.tsbuildinfo
+
+# Local runtime state (never commit DB, snapshots, exports, logs, or user secrets)
+runtime/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+exports/
+.env
+.env.*
+config/agents.local.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

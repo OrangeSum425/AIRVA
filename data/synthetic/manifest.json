@@ -1,0 +1,247 @@
+{
+  "schema_version": 1,
+  "generated_by": "scripts/generate_synthetic_data.py",
+  "is_synthetic": true,
+  "figures": {
+    "N1_v1": {
+      "file": "data/synthetic/figures/N1_geometry_v1.png",
+      "sha256": "1720e41959d8ddab96ad8c5dbaaa6e1e61cdabff4c8fd2eddc9aad3307adb178",
+      "width": 1600,
+      "height": 1040,
+      "anchors": {
+        "pmt_1": {
+          "object_id": "pmt_1",
+          "label": "P₁",
+          "theta_deg": 22.5,
+          "d_m": 1.42,
+          "norm": {
+            "x": 0.68487,
+            "y": 0.5583
+          }
+        },
+        "pmt_2": {
+          "object_id": "pmt_2",
+          "label": "P₂",
+          "theta_deg": 54.0,
+          "d_m": 1.78,
+          "norm": {
+            "x": 0.57038,
+            "y": 0.33489
+          }
+        },
+        "pmt_3": {
+          "object_id": "pmt_3",
+          "label": "P₃",
+          "theta_deg": 78.0,
+          "d_m": 2.08,
+          "norm": {
+            "x": 0.44099,
+            "y": 0.24626
+          }
+        }
+      }
+    },
+    "N2_v1": {
+      "file": "data/synthetic/figures/N2_pmt_response_v1.png",
+      "sha256": "0efc7502dd346653cf68bcad05eaecf6878c4d70a1a4f0d2e5e519a69a0e3d19",
+      "width": 1600,
+      "height": 1040,
+      "anchors": {
+        "pmt_0": {
+          "object_id": "pmt_0",
+          "label": "P₀",
+          "theta_deg": 10.0,
+          "d_m": 1.36,
+          "resp": 0.908,
+          "err": 0.019,
+          "norm": {
+            "x": 0.20545,
+            "y": 0.24626
+          }
+        },
+        "pmt_1": {
+          "object_id": "pmt_1",
+          "label": "P₁",
+          "theta_deg": 22.5,
+          "d_m": 1.42,
+          "resp": 0.842,
+          "err": 0.018,
+          "norm": {
+            "x": 0.32477,
+            "y": 0.29087
+          }
+        },
+        "pmt_4": {
+          "object_id": "pmt_4",
+          "label": "P₄",
+          "theta_deg": 38.0,
+          "d_m": 1.58,
+          "resp": 0.706,
+          "err": 0.017,
+          "norm": {
+            "x": 0.47273,
+            "y": 0.3828
+          }
+        },
+        "pmt_2": {
+          "object_id": "pmt_2",
+          "label": "P₂",
+          "theta_deg": 54.0,
+          "d_m": 1.78,
+          "resp": 0.516,
+          "err": 0.015,
+          "norm": {
+            "x": 0.62545,
+            "y": 0.51122
+          }
+        },
+        "pmt_5": {
+          "object_id": "pmt_5",
+          "label": "P₅",
+          "theta_deg": 66.5,
+          "d_m": 1.94,
+          "resp": 0.342,
+          "err": 0.014,
+          "norm": {
+            "x": 0.74477,
+            "y": 0.62883
+          }
+        },
+        "pmt_3": {
+          "object_id": "pmt_3",
+          "label": "P₃",
+          "theta_deg": 78.0,
+          "d_m": 2.08,
+          "resp": 0.194,
+          "err": 0.012,
+          "norm": {
+            "x": 0.85455,
+            "y": 0.72887
+          }
+        }
+      }
+    },
+    "N2_v2": {
+      "file": "data/synthetic/figures/N2_pmt_response_v2.png",
+      "sha256": "244e867d214fe9756a12397d0d77705b4a15c3bbb4974f2f146b4265d1b1610b",
+      "width": 1600,
+      "height": 1040,
+      "anchors": {
+        "pmt_0": {
+          "object_id": "pmt_0",
+          "label": "P₀",
+          "theta_deg": 10.0,
+          "d_m": 1.36,
+          "resp": 0.905,
+          "err": 0.016,
+          "norm": {
+            "x": 0.20545,
+            "y": 0.24829
+          }
+        },
+        "pmt_1": {
+          "object_id": "pmt_1",
+          "label": "P₁",
+          "theta_deg": 22.5,
+          "d_m": 1.42,
+          "resp": 0.838,
+          "err": 0.015,
+          "norm": {
+            "x": 0.32477,
+            "y": 0.29357
+          }
+        },
+        "pmt_4": {
+          "object_id": "pmt_4",
+          "label": "P₄",
+          "theta_deg": 38.0,
+          "d_m": 1.58,
+          "resp": 0.703,
+          "err": 0.015,
+          "norm": {
+            "x": 0.47273,
+            "y": 0.38482
+          }
+        },
+        "pmt_2": {
+          "object_id": "pmt_2",
+          "label": "P₂",
+          "theta_deg": 54.0,
+          "d_m": 1.78,
+          "resp": 0.514,
+          "err": 0.013,
+          "norm": {
+            "x": 0.62545,
+            "y": 0.51257
+          }
+        },
+        "pmt_5": {
+          "object_id": "pmt_5",
+          "label": "P₅",
+          "theta_deg": 66.5,
+          "d_m": 1.94,
+          "resp": 0.345,
+          "err": 0.012,
+          "norm": {
+            "x": 0.74477,
+            "y": 0.62681
+          }
+        },
+        "pmt_3": {
+          "object_id": "pmt_3",
+          "label": "P₃",
+          "theta_deg": 78.0,
+          "d_m": 2.08,
+          "resp": 0.196,
+          "err": 0.011,
+          "norm": {
+            "x": 0.85455,
+            "y": 0.72752
+          }
+        }
+      }
+    },
+    "B0_v1": {
+      "file": "data/synthetic/figures/B0_dual_window_v1.png",
+      "sha256": "99cd324ccdd3829274875217941e5f0bcdb08ef6ddc4f61bf70e311482463c0c",
+      "width": 1680,
+      "height": 1000,
+      "anchors": {
+        "b0_threshold": {
+          "object_id": "b0_threshold",
+          "label": "阈值线",
+          "norm": {
+            "x": 0.16951,
+            "y": 0.38876
+          }
+        },
+        "b0_p0_on": {
+          "object_id": "b0_p0_on",
+          "label": "P₀_on",
+          "norm": {
+            "x": 0.70728,
+            "y": 0.32904
+          }
+        },
+        "b0_p0_off": {
+          "object_id": "b0_p0_off",
+          "label": "P₀_off",
+          "norm": {
+            "x": 0.90123,
+            "y": 0.27348
+          }
+        }
+      }
+    }
+  },
+  "evidence": {
+    "counts_v1": {
+      "file": "data/synthetic/evidence/counts_v1.json",
+      "sha256": "475391874cbd949837ffaedea3946b720e4aac6038adf3eaa0b6d004dccde5b1"
+    },
+    "legacy_agent_sync": {
+      "file": "data/synthetic/legacy_agent_sync.md",
+      "sha256": "3130ba1e37f8b96fc4df18c6919b6f8e1f994e4b0f619a05d952ec43735fa3e9"
+    }
+  }
+}

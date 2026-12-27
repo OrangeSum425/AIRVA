@@ -1,0 +1,273 @@
+"""Central Agent Registry combining the 4 real adapter definitions and the Replay adapter."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any
+
+from ..db import Database, append_event, utc_now_iso
+from .antigravity import AntigravityACPAdapter
+from .base import AgentAdapter, AgentProfileConfig, ProbeResult
+from .codex import CodexAppServerAdapter
+from .deepseek import DeepSeekHarnessACPAdapter
+from .kimi import KimiCodeACPAdapter
+from .replay import ReplayAdapter, VALID_REPLAY_SCENARIOS
+
+
+class AgentRegistry:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        self.adapters: dict[str, AgentAdapter] = {
+            "codex": CodexAppServerAdapter(),
+            "antigravity": AntigravityACPAdapter(),
+            "deepseek": DeepSeekHarnessACPAdapter(),
+            "kimi": KimiCodeACPAdapter(),
+            "replay": ReplayAdapter(),
+        }
+        self.replay = ReplayAdapter()
+
+    def _row_to_config(self, row: Any) -> AgentProfileConfig:
+        return AgentProfileConfig(
+            id=row["id"],
+            display_name=row["display_name"],
+            transport=row["transport"],
+            role_default=row["role_default"],
+            executable=row["executable"],
+            args=json.loads(row["args_json"]),
+            runtime_cwd=row["runtime_cwd"],
+            config_source=row["config_source"],
+            model_id=row["model_id"],
+            available_models=json.loads(row["available_models_json"]),
+            outbound_policy=json.loads(row["outbound_policy_json"]),
+            is_simulated=bool(row["is_simulated"]),
+        )
+
+    def _serialize_profile(self, row: Any) -> dict[str, Any]:
+        cfg = self._row_to_config(row)
+        adapter = self.adapters.get(cfg.id)
+        validation_issues = adapter.validate_config(cfg) if adapter else []
+        caps = adapter.capability_sample(cfg.model_id) if adapter else None
+        proto_caps = json.loads(row["protocol_capabilities_json"])
+        model_caps = json.loads(row["model_capabilities_json"])
+        if caps:
+            # Ensure newly selected model vision flag stays accurate without faking verified status
+            model_caps["selected_model_vision"] = caps.model_available["selected_model_vision"]
+        return {
+            "id": row["id"],
+            "display_name": row["display_name"],
+            "transport": row["transport"],
+            "role_default": row["role_default"],
+            "executable": row["executable"],
+            "args": json.loads(row["args_json"]),
+            "runtime_cwd": row["runtime_cwd"],
+            "config_source": row["config_source"],
+            "model_id": row["model_id"],
+            "available_models": json.loads(row["available_models_json"]),
+            "capabilities": {
+                "protocol_support": proto_caps,
+                "model_available": model_caps,
+                "verified_local_isolation": bool(row["verified_isolation"]),
+            },
+            "probe_status": row["probe_status"],
+            "probe_version": row["probe_version"],
+            "probe_message": row["probe_message"],
+            "can_dispatch_real_task": False,  # M0 enforces no real unverified dispatch
+            "outbound_policy": json.loads(row["outbound_policy_json"]),
+            "is_simulated": bool(row["is_simulated"]),
+            "missing_requirements": validation_issues,
+            "notes": row["notes"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        order = {"codex": 1, "antigravity": 2, "deepseek": 3, "kimi": 4, "replay": 5}
+        with self.db.readonly() as conn:
+            rows = conn.execute("SELECT * FROM agent_profiles").fetchall()
+        items = [self._serialize_profile(r) for r in rows]
+        items.sort(key=lambda x: order.get(x["id"], 99))
+        return items
+
+    def update_config(self, agent_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        if agent_id not in self.adapters:
+            raise KeyError(f"未注册的 Agent: {agent_id}")
+
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM agent_profiles WHERE id = ?", (agent_id,)).fetchone()
+            if not row:
+                raise KeyError(f"未找到 Agent 配置: {agent_id}")
+
+            executable = updates.get("executable", row["executable"])
+            args = updates.get("args", json.loads(row["args_json"]))
+            runtime_cwd = updates.get("runtime_cwd", row["runtime_cwd"])
+            model_id = updates.get("model_id", row["model_id"])
+            role_default = updates.get("role_default", row["role_default"])
+            outbound_policy = updates.get("outbound_policy", json.loads(row["outbound_policy_json"]))
+            available_models = json.loads(row["available_models_json"])
+
+            if role_default not in {"author", "reviewer", "extra_reviewer"}:
+                raise ValueError(f"非法角色配置: {role_default}")
+
+            # Antigravity/Neon rule: never silently substitute an unavailable model
+            if model_id and available_models and model_id not in available_models:
+                raise ValueError(
+                    f"模型 '{model_id}' 不在 {agent_id} 的可用选项 {available_models} 中，禁止静默切换模型。"
+                )
+
+            adapter = self.adapters[agent_id]
+            caps = adapter.capability_sample(model_id)
+
+            conn.execute(
+                """
+                UPDATE agent_profiles
+                SET executable = ?, args_json = ?, runtime_cwd = ?, model_id = ?,
+                    role_default = ?, outbound_policy_json = ?, config_source = 'local_user_override',
+                    model_capabilities_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    str(executable or "").strip(),
+                    json.dumps(list(args) if isinstance(args, list) else [], ensure_ascii=False),
+                    runtime_cwd if runtime_cwd is not None else None,
+                    str(model_id or "").strip(),
+                    role_default,
+                    json.dumps(outbound_policy, ensure_ascii=False),
+                    json.dumps(caps.model_available, ensure_ascii=False),
+                    utc_now_iso(),
+                    agent_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM agent_profiles WHERE id = ?", (agent_id,)).fetchone()
+            return self._serialize_profile(updated)
+
+    def probe_agent(self, agent_id: str) -> dict[str, Any]:
+        if agent_id not in self.adapters:
+            raise KeyError(f"未注册的 Agent: {agent_id}")
+
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM agent_profiles WHERE id = ?", (agent_id,)).fetchone()
+            if not row:
+                raise KeyError(f"未找到 Agent: {agent_id}")
+            cfg = self._row_to_config(row)
+            adapter = self.adapters[agent_id]
+            result: ProbeResult = adapter.probe(cfg)
+
+            conn.execute(
+                """
+                UPDATE agent_profiles
+                SET probe_status = ?, probe_version = ?, probe_message = ?,
+                    protocol_capabilities_json = ?, model_capabilities_json = ?,
+                    verified_isolation = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    result.status,
+                    result.version,
+                    result.message,
+                    json.dumps(result.capabilities.protocol_support, ensure_ascii=False),
+                    json.dumps(result.capabilities.model_available, ensure_ascii=False),
+                    1 if result.capabilities.verified_local_isolation else 0,
+                    utc_now_iso(),
+                    agent_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM agent_profiles WHERE id = ?", (agent_id,)).fetchone()
+            serialized = self._serialize_profile(updated)
+            serialized["probe_result"] = {
+                "status": result.status,
+                "available": result.available,
+                "version": result.version,
+                "message": result.message,
+                "missing_requirements": result.missing_requirements,
+                "is_simulated": result.is_simulated,
+            }
+            return serialized
+
+    def simulate_contract_scenario(
+        self,
+        *,
+        task_id: str,
+        agent_id: str,
+        scenario: str,
+        artifact_id: str = "N2",
+        revision_id: str = "rev_n2_v1",
+        prompt_text: str = "",
+    ) -> dict[str, Any]:
+        """Run T09 deterministic replay scenario for any of the 4 providers without faking real status."""
+        if agent_id not in {"codex", "antigravity", "deepseek", "kimi", "replay"}:
+            raise KeyError(f"未注册的 Agent: {agent_id}")
+        if scenario not in VALID_REPLAY_SCENARIOS:
+            raise ValueError(f"不支持的场景: {scenario}，可选 {VALID_REPLAY_SCENARIOS}")
+
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM agent_profiles WHERE id = ?", (agent_id,)).fetchone()
+            if not row:
+                raise KeyError(f"未找到 Agent: {agent_id}")
+            cfg = self._row_to_config(row)
+
+            # NOTE: Replay NEVER updates real probe_status to online!
+            session = self.replay.open(
+                cfg,
+                workspace="synthetic_demo",
+                role=cfg.role_default,
+                policy=cfg.outbound_policy,
+            )
+            run_id = self.replay.start_turn(
+                session,
+                {
+                    "scenario": scenario,
+                    "artifact_id": artifact_id,
+                    "revision_id": revision_id,
+                    "prompt": prompt_text,
+                },
+            )
+            norm_events = self.replay.events(session, 0)
+
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO agent_runs (
+                    id, task_id, agent_profile_id, session_id, bound_role, transport,
+                    actual_program_version, actual_model, capabilities_snapshot_json, status, is_simulated, started_at, ended_at
+                ) VALUES (?, ?, ?, ?, ?, 'replay', 'replay-m0.1', ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    run_id,
+                    task_id,
+                    agent_id,
+                    session.session_id,
+                    cfg.role_default,
+                    f"{cfg.model_id} [模拟]",
+                    json.dumps(self.adapters[agent_id].capability_sample(cfg.model_id).to_dict(), ensure_ascii=False),
+                    "completed" if scenario == "normal" else "failed",
+                    now,
+                    now,
+                ),
+            )
+
+            stored_events = []
+            for ev in norm_events:
+                stored = append_event(
+                    conn,
+                    task_id,
+                    ev.event_type,
+                    {
+                        **ev.payload,
+                        "is_background_late": ev.is_background_late,
+                        "simulated_notice": "模拟回放事件（不记作实测在线）",
+                    },
+                    run_id=run_id,
+                    role=ev.role,
+                    target_revision_id=revision_id,
+                )
+                stored_events.append(stored)
+
+            return {
+                "agent_id": agent_id,
+                "scenario": scenario,
+                "run_id": run_id,
+                "session_id": session.session_id,
+                "is_simulated": True,
+                "counts_as_real_probe": False,
+                "events": stored_events,
+            }
