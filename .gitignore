@@ -28,6 +28,12 @@ exports/
 .env.*
 config/agents.local.json
 
+# Build & Release artifacts (do not commit multi-MB installers or executables to git)
+release/
+build/
+dist/
+*.spec
+
 # OS / Editor
 .DS_Store
 Thumbs.db

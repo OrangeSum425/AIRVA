@@ -25,11 +25,28 @@ def test_desktop_port_and_geometry_persistence(tmp_path: Path):
 
     geom_file = tmp_path / "desktop_window_state.json"
     default_geom = mod.load_window_geometry(geom_file)
-    assert default_geom["width"] == 1400 and default_geom["height"] == 880
+    assert default_geom["width"] == 1366 and default_geom["height"] == 820
 
     geom_file.write_text('{"width": 1280, "height": 800, "x": 100, "y": 80}', encoding="utf-8")
     loaded = mod.load_window_geometry(geom_file)
     assert loaded == {"width": 1280, "height": 800, "x": 100, "y": 80}
+
+
+def test_single_instance_mutex_blocks_duplicate_launch(tmp_path: Path):
+    mod = _load_launcher_module()
+    g1 = mod.SingleInstanceGuard(tmp_path / "mira_user_data")
+    g2 = mod.SingleInstanceGuard(tmp_path / "mira_user_data")
+    try:
+        assert g1.try_acquire() is True
+        assert g2.try_acquire() is False
+    finally:
+        g1.release()
+    # After release, a new instance can acquire cleanly
+    g3 = mod.SingleInstanceGuard(tmp_path / "mira_user_data")
+    try:
+        assert g3.try_acquire() is True
+    finally:
+        g3.release()
 
 
 def test_desktop_api_missing_snapshot_guard_and_info(tmp_path: Path):

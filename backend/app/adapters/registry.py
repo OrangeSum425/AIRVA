@@ -51,6 +51,11 @@ class AgentRegistry:
         caps = adapter.capability_sample(cfg.model_id) if adapter else None
         proto_caps = json.loads(row["protocol_capabilities_json"])
         model_caps = json.loads(row["model_capabilities_json"])
+        native_caps = (
+            json.loads(row["native_capabilities_json"])
+            if "native_capabilities_json" in row.keys() and row["native_capabilities_json"]
+            else {}
+        )
         if caps:
             # Ensure newly selected model vision flag stays accurate without faking verified status
             model_caps["selected_model_vision"] = caps.model_available["selected_model_vision"]
@@ -76,6 +81,7 @@ class AgentRegistry:
             "capabilities": {
                 "protocol_support": proto_caps,
                 "model_available": model_caps,
+                "native_capabilities": native_caps,
                 "verified_local_isolation": bool(row["verified_isolation"]),
             },
             "probe_status": row["probe_status"],

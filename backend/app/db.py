@@ -1,6 +1,6 @@
-"""SQLite persistence layer — single authoritative state store.
+"""SQLite persistence layer — single authoritative state store (M0 + Round 2 v0.3.1).
 
-All domain mutations and Event inserts commit atomically inside the same SQLite transaction.
+All domain mutations and Event / InboxEvent inserts commit atomically inside the same SQLite transaction.
 """
 
 from __future__ import annotations
@@ -51,6 +51,20 @@ CREATE TABLE IF NOT EXISTS projects (
     checklist_template_json TEXT NOT NULL,
     budget_json TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
+    is_pinned INTEGER NOT NULL DEFAULT 0,
+    is_archived INTEGER NOT NULL DEFAULT 0,
+    is_demo INTEGER NOT NULL DEFAULT 0,
+    readonly_inputs_json TEXT NOT NULL DEFAULT '[]',
+    output_dir TEXT NOT NULL DEFAULT '',
+    instruction_source TEXT NOT NULL DEFAULT '',
+    default_agent_id TEXT NOT NULL DEFAULT 'codex',
+    model_prefs_json TEXT NOT NULL DEFAULT '{}',
+    allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+    outbound_scope_json TEXT NOT NULL DEFAULT '{"allow_external_send":false,"allowed_materials":["local_only"]}',
+    config_version INTEGER NOT NULL DEFAULT 1,
+    last_task_id TEXT,
+    last_session_id TEXT,
+    last_view_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -93,6 +107,7 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     supported_efforts_json TEXT NOT NULL DEFAULT '["low","medium","high"]',
     protocol_capabilities_json TEXT NOT NULL DEFAULT '{}',
     model_capabilities_json TEXT NOT NULL DEFAULT '{}',
+    native_capabilities_json TEXT NOT NULL DEFAULT '{}',
     verified_isolation INTEGER NOT NULL DEFAULT 0,
     probe_status TEXT NOT NULL DEFAULT 'unprobed',
     probe_version TEXT,
@@ -103,9 +118,44 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    session_kind TEXT NOT NULL DEFAULT 'direct_agent',
+    agent_profile_id TEXT REFERENCES agent_profiles(id),
+    vendor_session_id TEXT,
+    bound_role TEXT NOT NULL DEFAULT 'author',
+    actual_cwd TEXT NOT NULL DEFAULT '',
+    permission_scope_json TEXT NOT NULL DEFAULT '{}',
+    config_digest TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT 'medium',
+    status TEXT NOT NULL DEFAULT 'active',
+    resume_capability TEXT NOT NULL DEFAULT 'live_resume',
+    title TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_views (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    active_tab TEXT NOT NULL DEFAULT 'main',
+    artifact_id TEXT,
+    revision_id TEXT,
+    selected_object_id TEXT,
+    draft_text TEXT NOT NULL DEFAULT '',
+    draft_attachments_json TEXT NOT NULL DEFAULT '[]',
+    scroll_top INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS agent_runs (
     id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES tasks(id),
+    project_id TEXT,
     agent_profile_id TEXT NOT NULL REFERENCES agent_profiles(id),
     session_id TEXT NOT NULL,
     bound_role TEXT NOT NULL,
@@ -119,6 +169,145 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     started_at TEXT NOT NULL,
     ended_at TEXT,
     cancelled_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dispatches (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    main_session_id TEXT NOT NULL REFERENCES sessions(id),
+    plan_version INTEGER NOT NULL DEFAULT 1,
+    goal_text TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'auto_dispatch',
+    lead_agent_id TEXT NOT NULL DEFAULT 'antigravity',
+    pinned_agent_id TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
+    progress_summary TEXT NOT NULL DEFAULT '',
+    final_summary_json TEXT NOT NULL DEFAULT '{}',
+    dissent_json TEXT NOT NULL DEFAULT '[]',
+    unverified_json TEXT NOT NULL DEFAULT '[]',
+    subsession_opened_count INTEGER NOT NULL DEFAULT 0,
+    manual_relay_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dispatch_steps (
+    id TEXT PRIMARY KEY,
+    dispatch_id TEXT NOT NULL REFERENCES dispatches(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    plan_version INTEGER NOT NULL DEFAULT 1,
+    step_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    step_kind TEXT NOT NULL,
+    branch_key TEXT NOT NULL DEFAULT 'main',
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    agent_profile_id TEXT,
+    bound_role TEXT NOT NULL DEFAULT 'author',
+    run_id TEXT,
+    session_id TEXT,
+    authorized_inputs_json TEXT NOT NULL DEFAULT '{}',
+    expected_deliverable TEXT NOT NULL DEFAULT '',
+    output_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'queued',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    idempotency_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(task_id, plan_version, step_key)
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    dispatch_id TEXT,
+    step_id TEXT,
+    session_id TEXT,
+    run_id TEXT,
+    category TEXT NOT NULL,
+    requestor_role TEXT NOT NULL DEFAULT 'reviewer',
+    requestor_agent_id TEXT,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    target_snapshot_id TEXT NOT NULL DEFAULT '',
+    working_dir TEXT NOT NULL DEFAULT '',
+    action_detail_json TEXT NOT NULL DEFAULT '{}',
+    affected_files_json TEXT NOT NULL DEFAULT '[]',
+    outbound_target TEXT NOT NULL DEFAULT 'none',
+    expected_side_effects TEXT NOT NULL DEFAULT '',
+    evidence_context_json TEXT NOT NULL DEFAULT '{}',
+    options_json TEXT NOT NULL DEFAULT '[]',
+    expires_at TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    decided_by TEXT,
+    decision_choice TEXT,
+    decision_reason TEXT NOT NULL DEFAULT '',
+    decided_at TEXT,
+    execution_result_json TEXT NOT NULL DEFAULT '{}',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS research_records (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task_id TEXT,
+    source_session_id TEXT,
+    record_type TEXT NOT NULL DEFAULT 'conclusion',
+    question TEXT NOT NULL,
+    statement TEXT NOT NULL,
+    assumptions_json TEXT NOT NULL DEFAULT '[]',
+    limitations_json TEXT NOT NULL DEFAULT '[]',
+    decision_reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending_verify',
+    evidence_version TEXT NOT NULL DEFAULT '',
+    evidence_sha256 TEXT NOT NULL DEFAULT '',
+    artifact_id TEXT,
+    revision_id TEXT,
+    owner TEXT NOT NULL DEFAULT 'human',
+    supersedes_id TEXT,
+    needs_reverify_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS record_dependencies (
+    id TEXT PRIMARY KEY,
+    upstream_record_id TEXT NOT NULL REFERENCES research_records(id),
+    downstream_record_id TEXT NOT NULL REFERENCES research_records(id),
+    relation_type TEXT NOT NULL DEFAULT 'derived_from',
+    created_at TEXT NOT NULL,
+    UNIQUE(upstream_record_id, downstream_record_id)
+);
+
+CREATE TABLE IF NOT EXISTS cross_project_refs (
+    id TEXT PRIMARY KEY,
+    source_project_id TEXT NOT NULL REFERENCES projects(id),
+    source_record_id TEXT,
+    source_artifact_id TEXT,
+    source_revision_id TEXT,
+    source_sha256 TEXT NOT NULL DEFAULT '',
+    target_project_id TEXT NOT NULL REFERENCES projects(id),
+    target_task_id TEXT NOT NULL REFERENCES tasks(id),
+    recipient_agent_id TEXT,
+    visible_summary TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    authorized_by TEXT NOT NULL DEFAULT 'human',
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS inbox_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL,
+    task_id TEXT,
+    approval_id TEXT,
+    event_kind TEXT NOT NULL,
+    summary_label TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -336,6 +525,11 @@ CREATE INDEX IF NOT EXISTS idx_findings_artifact_rev ON findings(artifact_id, ta
 CREATE INDEX IF NOT EXISTS idx_checks_task_artifact ON checks(task_id, artifact_id, revision_id);
 CREATE INDEX IF NOT EXISTS idx_votes_task_snapshot ON votes(task_id, review_snapshot_id, confirmation_round);
 CREATE INDEX IF NOT EXISTS idx_chat_agent_session ON chat_messages(task_id, agent_profile_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_project_task ON sessions(project_id, task_id);
+CREATE INDEX IF NOT EXISTS idx_approvals_project_status ON approvals(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_records_project_status ON research_records(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_dispatch_task_ver ON dispatches(task_id, plan_version);
+CREATE INDEX IF NOT EXISTS idx_inbox_events_seq ON inbox_events(seq);
 """
 
 
@@ -357,10 +551,25 @@ class Database:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA_SQL)
-            # Safe idempotent column migrations for existing local SQLite databases
             migrations = [
+                ("projects", "is_pinned", "INTEGER NOT NULL DEFAULT 0"),
+                ("projects", "is_archived", "INTEGER NOT NULL DEFAULT 0"),
+                ("projects", "is_demo", "INTEGER NOT NULL DEFAULT 0"),
+                ("projects", "readonly_inputs_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("projects", "output_dir", "TEXT NOT NULL DEFAULT ''"),
+                ("projects", "instruction_source", "TEXT NOT NULL DEFAULT ''"),
+                ("projects", "default_agent_id", "TEXT NOT NULL DEFAULT 'codex'"),
+                ("projects", "model_prefs_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("projects", "allowed_tools_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("projects", "outbound_scope_json", "TEXT NOT NULL DEFAULT '{\"allow_external_send\":false}'"),
+                ("projects", "config_version", "INTEGER NOT NULL DEFAULT 1"),
+                ("projects", "last_task_id", "TEXT"),
+                ("projects", "last_session_id", "TEXT"),
+                ("projects", "last_view_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("agent_profiles", "reasoning_effort", "TEXT NOT NULL DEFAULT 'medium'"),
                 ("agent_profiles", "supported_efforts_json", "TEXT NOT NULL DEFAULT '[\"low\",\"medium\",\"high\"]'"),
+                ("agent_profiles", "native_capabilities_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("agent_runs", "project_id", "TEXT"),
                 ("agent_runs", "actual_reasoning_effort", "TEXT"),
                 ("chat_messages", "model_id", "TEXT"),
                 ("chat_messages", "reasoning_effort", "TEXT"),
@@ -407,7 +616,6 @@ def append_event(
     role: str | None = None,
     target_revision_id: str | None = None,
 ) -> dict[str, Any]:
-    """Append a normalized, sanitized event inside an active SQLite transaction."""
     if event_type not in VALID_EVENT_TYPES:
         raise ValueError(f"Unsupported event_type: {event_type}")
 
@@ -437,13 +645,38 @@ def append_event(
     }
 
 
-def compute_review_snapshot_id(conn: sqlite3.Connection, task_id: str) -> str:
-    """Deterministically hash the complete reviewable state set (Section 4.1).
+def append_inbox_event(
+    conn: sqlite3.Connection,
+    project_id: str,
+    event_kind: str,
+    summary_label: str,
+    *,
+    task_id: str | None = None,
+    approval_id: str | None = None,
+) -> dict[str, Any]:
+    """Emit a lightweight cross-project reminder event (IDs + status label only, NO research body)."""
+    event_id = f"ibx_{uuid.uuid4().hex[:12]}"
+    now = utc_now_iso()
+    cur = conn.execute(
+        """
+        INSERT INTO inbox_events (event_id, project_id, task_id, approval_id, event_kind, summary_label, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (event_id, project_id, task_id, approval_id, event_kind, summary_label, now),
+    )
+    return {
+        "seq": cur.lastrowid,
+        "event_id": event_id,
+        "project_id": project_id,
+        "task_id": task_id,
+        "approval_id": approval_id,
+        "event_kind": event_kind,
+        "summary_label": summary_label,
+        "created_at": now,
+    }
 
-    Binds: delivery_scope, artifact current revisions & digests, claim versions,
-    input/evidence digests & selection configs, audit rules version, and required roles.
-    Work logs, UI state, and comment timestamps deliberately do NOT affect this hash.
-    """
+
+def compute_review_snapshot_id(conn: sqlite3.Connection, task_id: str) -> str:
     task_row = conn.execute(
         "SELECT delivery_scope, required_roles_json, extra_reviewer_required FROM tasks WHERE id = ?",
         (task_id,),

@@ -1,44 +1,80 @@
 # MIRA
 
-**M**ulti-agent **I**nspection for **R**esearch **A**rtifacts · 本地优先的科研图件审阅与多 Agent 协作桌面工作台
+**M**ulti-agent **I**nspection for **R**esearch **A**rtifacts · 本地优先的 Windows 原生多 Agent 科研协作与审图桌面工作台
 
-> Windows Native Desktop（PyWebView / Edge WebView2 + React / TypeScript / KaTeX + FastAPI / SQLite）· MIT License
+> Windows Native Desktop（PyWebView / Edge WebView2 + React / TypeScript / KaTeX + FastAPI / SQLite）· MIT License · 当前版本 **`v0.2.0`（Round 2）**
 
-当前版本为 **M0 里程碑**（离线合成数据与确定性回放）。无需安装外部模型客户端、无需登录账号或配置 API 密钥，即可直接启动桌面端体验图件、公式、正式输出、独立复算与审核意见的全链路联动。
-
----
-
-## 设计目标
-
-1. **让非本方向合作者看懂一张图**：选中图件即同屏呈现研究问题、一句话可核实结论、公式与变量定义、适用样本、误差来源与限制，并提供“给非本方向成员的讲法”。
-2. **让分析者从同一页追到数据并复算**：点击图上数据点双向定位对应读数行与证据表；独立复算校验触发配对、分母一致性与容差，拦截“结果碰巧正确”。
-3. **严格分离执行过程与正式输出**：聊天记录、工具调用摘要、进度与报错默认收起于底部抽屉，不占据正式结论位置；绝不保存或展示模型内部原始思维链（CoT）。
-4. **多 Agent 架构从第一版即开放**：统一适配器契约，原生保留 **Codex**、**Neon (Antigravity ACP)**、**DeepSeek (Harness ACP)**、**Kimi (Code CLI ACP)** 四种 Agent 的注册定义、模型与思考强度切换、能力矩阵与独立回放适配器。
+MIRA 面向多项目科研协作与结果审图复核：用户在**主对话中一次说明目标**，由后台完成规划分派、独立数值复算、问题自动修订与统一汇总交付；同时保留多项目硬隔离、统一审批中心、长期科研记录影响链与三栏图件联动审阅能力。
 
 ---
 
-## 核心特性（M0 已实现）
+## 核心特性（v0.2.0）
 
-- **原生 Windows 桌面端**：单进程内嵌回环本地服务（`127.0.0.1` 随机空闲端口 + 每次启动独立会话令牌），基于系统 Edge WebView2 渲染，支持系统标题栏深浅主题联动、原生“另存为”保存纯净原图与导出文件、系统剪贴板、窗口尺寸位置与阅读状态跨重启恢复、键盘快捷键（`Ctrl+1..4`、`Ctrl+B`、`Ctrl+J`、`Ctrl+Shift+D`、`Esc`）。
-- **Codex 风格三栏工作台**：左栏项目与图件树（默认 `216 px`）、中间正式输出与交互式图件区、右栏备注与审核检查栏（默认 `340 px`），支持拖拽调宽并持久化，`< 1100 px` 自动收起左栏，`< 760 px` 备注自动移至图下。
-- **图件、公式、结论与意见双向联动**：
-  - `N2` 与 `N1` 同场景按稳定 `object_id`（`pmt_1`、`pmt_2`）自动跨图定位，切换至无关场景 `B0` 时清除定位；行序打乱不影响对象 ID 绑定。
-  - 支持内容区域归一化框选提意见、全屏放大保留选中点读数与单位、保存不含界面标记的纯净原图；历史无快照版本严格提示“旧版不可用”，禁止以新版冒充旧版。
-  - KaTeX 离线渲染（字体本地打包，零外网 CDN），支持排版 / LaTeX 源码切换、一键复制 LaTeX 与汇报备注。
-- **独立复算、双轮确认与脱敏导入导出**：
-  - `B0` 双窗占有数基于 `counts_v1.json` 独立复算，拦截双分母同比例错误、缺计数、零分母与未配对触发。
-  - 同名换图、仅改输入表、仅改样本选择三类变更均更新 `review_snapshot_id` 并使受影响检查失效；支持连续两轮确认结案、`图件通过 / 数值通过 / PPT 已换图` 三独立签核轨道、可选 MCP 同核入口、旧 `AGENT_SYNC.md` 只读导入与脱敏导出（不含图像字节）。
-- **四 Agent 架构与模型 / 思考强度切换**：支持在顶栏快捷浮层、对话输入框与“设置 → Agent”三处即时切换模型与思考强度（`关闭 / 低 / 中 / 高 / 极高`），支持动态添加自定义模型 ID，严格按模型能力校验并禁止静默换模型或静默降档；离线回放持续标注“模拟”。
+- **主窗口目标自动分派与零人工转述**：在主对话下发目标后，系统自动拆解分工、执行独立数值复算，捕获错分母等问题后自动退回修订并复核，最终在同一窗口输出结论、KaTeX 公式、修订追踪与未核实边界（支持一键追问“只更新讲稿，图不要动”且保持图件不动）。
+- **多项目硬隔离与干净冷启动**：
+  - 正常冷启动默认进入干净的**本地真实工作区**（`%LOCALAPPDATA%\MIRA\real\`），**零预置假项目**；任意本地文件夹均可直接作为项目打开（不要求是 Git 仓库）。
+  - 独立的**离线示例空间**（`%LOCALAPPDATA%\MIRA\demo\`）与真实数据物理隔离，一键切换即可体验完整多项目、审批、科研记录影响链与 N1/N2/B0 审图流程。
+  - 支持物理目录重合/嵌套/联接冲突检测、项目内严格隔离检索、显式授权且可随时撤销的跨项目只读引用，以及存在进行中任务时的归档保护。
+- **统一审批中心（待我处理）**：清晰区分**执行授权**（经专用接口 `/api/runs/{run_id}/permissions/{id}` 仅允许本次，不授全局权限）、**科研裁决**与**结果发布**（仅记决定不自动改写本地文件/PPT），与主对话内联决策卡片共享同一审批 ID，支持多窗口乐观并发冲突拦截（`409`）。
+- **长期科研记录与依赖影响传播**：维护项目级结论、假设、限制与证据版本（`已核实 / 待验证 / 已否决 / 待复核`）；上游计数表变更时，自动沿依赖链精确标出受影响下游结论与讲稿，无关图件保持不变。
+- **经典纯色桌面界面（零毛玻璃）**：深色（`#101010` / `#141414` / `#1D1D1D` + `#F1BC59` / `#6ACEB0`）、浅色（`#F4F4F3` / `#FFFFFF` / `#FAFAF9`）与跟随系统三态切换，深色启动无白闪，白底科研图件深色模式不反色；模型与思考强度切换收敛至底部输入框内。
+- **三栏图件联动与独立复算（M0 完整保留）**：支持 `object_id` 跨图定位、行序无关读数绑定、框选区域锚定意见、离线 KaTeX 渲染、独立复算拦截“结果碰巧正确”、双轮确认、三独立签核轨道、`AGENT_SYNC.md` 只读导入与无图字节脱敏导出。
+- **Windows 原生桌面交付**：单实例锁（二次启动唤醒已有窗口）、自定义 `.ico` 图标、系统托盘驻留（有活跃任务或待审批时关闭窗口不中断后台运行）、可配置非敏感系统通知、独立打包 `MIRA.exe` 与免管理员单用户安装包 `MIRA-Setup-0.2.0.exe`（升级与卸载均保留用户数据）。
+- **四 Agent 原生架构与诚实能力状态**：统一接入 **Codex App Server**、**Neon (Antigravity ACP)**、**DeepSeek (Harness ACP)**、**Kimi (Code CLI ACP)** 协议客户端（真实 stdio JSON-RPC 2.0）及离线 **Replay**，支持动态自定义模型与思考强度，清晰区分“已验证 / 待验证 / 原生端专用 / 策略禁用 / 不支持”，绝不伪造实连状态。
 
 ---
 
-## 路线图
+## 普通用户使用方式（Windows 10/11）
 
-| 里程碑 | 目标范围 | 当前状态 |
-|---|---|---|
-| **M0 · 桌面端与离线回放** | 原生桌面窗口、合成数据、SQLite 持久化、图件/公式/意见联动、独立复算、四 Agent 注册与契约回放 | **已完成**（18/18 pytest + 12/12 实窗冒烟通过） |
-| **M1 · 双 Agent 实审** | Codex App Server JSON-RPC、Antigravity ACP 实连、本地任务队列、真实只读隔离沙箱与断线恢复 | 规划中 |
-| **M2 · 扩展接入** | DeepSeek Harness ACP、Kimi Code CLI ACP 实连、可选外部 MCP 客户端接入 | 规划中 |
+无需安装 Python、Node.js 或命令行工具（Windows 10/11 内置 Edge WebView2 Runtime）：
+
+1. 运行单用户安装包 **`MIRA-Setup-0.2.0.exe`**（默认安装至 `%LOCALAPPDATA%\Programs\MIRA\`，无需管理员权限，自动创建开始菜单与可选桌面快捷方式），或直接双击独立包中的 **`MIRA.exe`**。
+2. 首次启动进入干净本地工作区：点击 **“打开本地项目目录”** 选择任意研究文件夹，或点击 **“体验离线示例”** 试用内置合成算例。
+3. 您的个人配置、项目数据库与快照均保存于 `%LOCALAPPDATA%\MIRA\`，覆盖升级或卸载程序均不会删除个人数据。
+
+> 未签名提示：开源阶段未购买商业代码签名证书，Windows SmartScreen 首次拦截时选择“更多信息 → 仍要运行”即可；构建产物均附带 `RELEASE_MANIFEST.json` SHA-256 校验值。
+
+---
+
+## 开发者构建与打包（Windows）
+
+前置要求：Python 3.11+、Node.js 18+。
+
+```powershell
+# 1. 安装后端、桌面壳与打包依赖
+python -m venv backend\.venv
+backend\.venv\Scripts\pip install -e "backend[dev]" pyinstaller pystray
+
+# 2. 构建前端离线资源（含本地 KaTeX 字体）
+cd frontend
+npm install
+npm run build
+cd ..
+
+# 3. 本地开发运行（start-desktop.ps1 / start-desktop.bat 仅作开发辅助脚本）
+.\start-desktop.ps1
+
+# 4. 打包独立 MIRA.exe 与单用户安装包 MIRA-Setup-0.2.0.exe（输出至 release/）
+backend\.venv\Scripts\python.exe scripts\build_windows_release.py
+```
+
+---
+
+## 自动化验证
+
+```powershell
+# 完整后端、协议桩、多项目/审批/记录/主对话调度与桌面壳单测（30 项）
+cd backend
+.\.venv\Scripts\pytest.exe -v
+
+# 独立打包版 MIRA.exe 实窗端到端验证与深/浅/窄窗截图（8 项）
+cd ..
+release\MIRA\MIRA.exe --smoke-test --runtime-dir runtime\smoke_rt --capture-dir runtime\smoke_caps
+```
+
+完整验收记录与实窗截图证据见：
+- Round 2（v0.2.0）验收报告：[docs/ROUND_2_ACCEPTANCE.md](docs/ROUND_2_ACCEPTANCE.md)
+- M0（v0.1.0）基线报告：[docs/M0_ACCEPTANCE_REPORT.md](docs/M0_ACCEPTANCE_REPORT.md)
 
 ---
 
@@ -46,64 +82,27 @@
 
 ```text
 .
-├── desktop/               # 原生 Windows 桌面壳（PyWebView + Edge WebView2 + 嵌入式本地服务）
-├── frontend/              # React + TypeScript + Vite + KaTeX 界面
-├── backend/               # FastAPI + SQLite + 独立复算引擎 + 审核状态机 + 四 Agent 适配器 + MCP 入口
+├── desktop/               # Windows 原生桌面壳（PyWebView + pystray 托盘 + 单实例锁）、安装器与图标资源
+├── frontend/              # React + TypeScript + Vite + KaTeX 纯色工作台界面
+├── backend/               # FastAPI + SQLite + 主对话调度 + 多项目 + 审批中心 + 科研记录 + 四 Agent 协议层
 │   ├── app/
-│   │   ├── adapters/      # base, acp_shared, codex/, antigravity/, deepseek/, kimi/, replay/
-│   │   ├── api/           # REST + SSE 增量事件流
-│   │   ├── mcp/           # 可选 MCP 工具封装（复用同一审核内核）
-│   │   └── services/      # recompute, review_engine, import_export
-│   └── tests/             # M0 验收、适配器契约与桌面壳 pytest 测试套件
+│   │   ├── adapters/      # base, acp_shared, stdio_rpc, codex, antigravity, deepseek, kimi, replay, registry
+│   │   ├── api/           # REST + SSE 事件流
+│   │   ├── mcp/           # 可选 MCP 工具封装
+│   │   └── services/      # dispatch_engine, project_service, inbox_records, migration, recompute, review_engine, import_export
+│   └── tests/             # M0、Round 2、适配器契约、stdio 桩与桌面壳测试套件
 ├── config/                # 无密钥配置模板（agents.template.json）
 ├── data/synthetic/        # 100% 合成演示图件（N1/N2/B0）、counts_v1.json、legacy_agent_sync.md
-├── scripts/               # 合成图件与数据确定性生成脚本
-├── docs/                  # M0 验收报告与审核说明
-├── start-desktop.ps1      # PowerShell 一键启动桌面端
-└── start-desktop.bat      # 双击启动桌面端（无终端黑窗）
+├── scripts/               # 合成数据生成、图标生成与 Windows 打包构建脚本
+├── docs/                  # M0 / Round 2 验收报告与实窗截图证据
+├── start-desktop.ps1      # 开发者辅助启动脚本（PowerShell）
+└── start-desktop.bat      # 开发者辅助启动脚本（批处理）
 ```
-
----
-
-## 快速启动（Windows）
-
-前置要求：Windows 10/11（内置 Edge WebView2 Runtime）、Python 3.11+、Node.js 18+。
-
-```powershell
-# 1. 初始化后端与桌面端运行环境
-python -m venv backend\.venv
-backend\.venv\Scripts\pip install -e "backend[dev]"
-
-# 2. 构建前端离线静态资源（含本地 KaTeX 字体）
-cd frontend
-npm install
-npm run build
-cd ..
-
-# 3. 启动 MIRA 原生桌面端（或直接双击 start-desktop.bat）
-.\start-desktop.ps1
-```
-
----
-
-## 运行自动化验证
-
-```powershell
-# 后端、四 Agent 适配器与桌面壳契约测试（18 项）
-cd backend
-.\.venv\Scripts\pytest.exe -v
-
-# 原生 Windows 桌面窗口端到端冒烟与截图验证（12 项）
-cd ..
-backend\.venv\Scripts\python.exe desktop\launcher.py --smoke-test --runtime-dir runtime\smoke_check --capture-dir runtime\smoke_captures
-```
-
-详细验收结果见 [docs/M0_ACCEPTANCE_REPORT.md](docs/M0_ACCEPTANCE_REPORT.md)。
 
 ---
 
 ## 隐私与开源规范
 
-- 仓库内所有示例图件均标注“合成示例”，不含任何真实实验数据、个人路径、未公开图件、日志或凭据。
-- 运行期产生的 SQLite 数据库（`runtime/workbench.db`）、只读快照、导出文件及本地覆盖配置（`config/agents.local.json`）均已纳入 `.gitignore`。
+- 仓库仅包含合成示例数据与测试，不含任何真实实验数据、个人路径、未公开图件、运行期日志或凭据。
+- `runtime/`、`release/`、`build/`、`*.db`、`config/agents.local.json` 等运行与构建产物均已纳入 `.gitignore`。
 - 许可证：[MIT](LICENSE)

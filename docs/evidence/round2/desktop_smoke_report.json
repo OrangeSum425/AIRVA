@@ -1,0 +1,100 @@
+{
+  "passed": true,
+  "checks": [
+    {
+      "name": "R2_01_clean_cold_start_and_solid_dark_tokens",
+      "ok": true,
+      "detail": {
+        "isDesktop": true,
+        "cleanOnboarding": true,
+        "theme": "dark",
+        "bodyBg": "rgb(20, 20, 20)",
+        "railBg": "rgb(16, 16, 16)",
+        "glassRules": 0,
+        "noTopbarModelDup": true
+      }
+    },
+    {
+      "name": "R2_02_demo_overview_dark",
+      "ok": true,
+      "detail": {
+        "hasOverview": true,
+        "kpiCount": 2,
+        "hasPending": true,
+        "bodyText": "M\nMIRA\n新任务\n概览\n待我处理\n1\n科研记录\n项目\n响应研究\n单管响应与双窗复核\n+ 新建任务\n独立核验\n设置\n离线示例空间\n切回本地\n工作台概览\n概览\n2026 年 12 月 27 日 · 星期日\n打开本地项目目录\n待我处理\n1\n包含需要确认的执行授权、科研裁决或发布决定\n活跃项目\n离线示例\n2\n所有项目当前均处于空闲或已就绪状态\n待决定事项\n进入待我处理\n执行授权\n允许在隔离临时区生成触发配对抽检报告\n项目：独立核验 · Co"
+      }
+    },
+    {
+      "name": "R2_03_t29_main_dispatch_dark",
+      "ok": true,
+      "detail": {
+        "hasDelivery": true,
+        "hasComposerModel": true,
+        "hasKatex": true,
+        "hasZeroCounts": true,
+        "hasAutoFix": true
+      }
+    },
+    {
+      "name": "R2_04_inbox_approval_detail_dark",
+      "ok": true,
+      "detail": {
+        "hasInbox": true,
+        "hasDetail": true,
+        "hasBoundaryNotice": true
+      }
+    },
+    {
+      "name": "R2_05_results_figure_review_dark",
+      "ok": true,
+      "detail": {
+        "hasResults": true,
+        "frameBg": "rgb(255, 255, 255)",
+        "imgLoaded": true,
+        "hasKatex": true,
+        "p1Selected": true
+      }
+    },
+    {
+      "name": "R2_06_records_impact_dark",
+      "ok": true,
+      "detail": {
+        "hasRecords": true,
+        "hasImpact": true,
+        "textOk": true
+      }
+    },
+    {
+      "name": "R2_07_light_theme_tokens",
+      "ok": true,
+      "detail": {
+        "theme": "light",
+        "bodyBg": "rgb(255, 255, 255)",
+        "railBg": "rgb(244, 244, 243)"
+      }
+    },
+    {
+      "name": "R2_08_narrow_window_layout",
+      "ok": true,
+      "detail": {
+        "width": 946,
+        "railHidden": true,
+        "noHorizOverflow": true
+      }
+    }
+  ],
+  "screenshots": [
+    "E:\\MIRA_CleanVerify\\Captures\\01_clean_cold_start_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\02_overview_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\03_main_dispatch_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\04_inbox_approval_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\05_results_figure_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\06_records_impact_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\07_overview_light.png",
+    "E:\\MIRA_CleanVerify\\Captures\\08_main_dispatch_light.png",
+    "E:\\MIRA_CleanVerify\\Captures\\09_inbox_approval_light.png",
+    "E:\\MIRA_CleanVerify\\Captures\\10_results_figure_light.png",
+    "E:\\MIRA_CleanVerify\\Captures\\11_narrow_960_dark.png"
+  ],
+  "errors": []
+}

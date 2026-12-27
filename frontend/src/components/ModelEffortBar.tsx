@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Brain, ChevronDown, Cpu, Eye, EyeOff, Plus } from 'lucide-react';
+import { Brain, ChevronDown, Cpu, Eye, EyeOff, Plus, ShieldCheck } from 'lucide-react';
 import { api } from '../api/client';
 import type { AgentProfile } from '../types/workbench';
 
@@ -9,6 +9,14 @@ export const EFFORT_LABELS: Record<string, string> = {
   medium: '中',
   high: '高',
   xhigh: '极高',
+};
+
+export const CAP_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
+  verified: { label: '已验证', cls: 'pill-pass' },
+  pending_verify: { label: '待验证', cls: 'pill-warn' },
+  native_only: { label: '原生端专用', cls: 'pill-sim' },
+  policy_blocked: { label: '策略禁用', cls: 'pill-fail' },
+  unsupported: { label: '不支持', cls: 'pill' },
 };
 
 export function formatEffortLabel(effort?: string | null): string {
@@ -22,6 +30,7 @@ interface ModelEffortPopoverProps {
   onSelectAgent: (agentId: string) => void;
   onAgentsUpdated: () => Promise<void>;
   onToast: (msg: string) => void;
+  placement?: 'up' | 'down';
 }
 
 export function ModelEffortPopover({
@@ -30,6 +39,7 @@ export function ModelEffortPopover({
   onSelectAgent,
   onAgentsUpdated,
   onToast,
+  placement = 'up',
 }: ModelEffortPopoverProps) {
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -76,9 +86,7 @@ export function ModelEffortPopover({
         reasoning_effort: nextEffort,
       });
       await onAgentsUpdated();
-      onToast(
-        `${active.display_name} 已切换模型为 ${nextModel}（思考强度：${formatEffortLabel(nextEffort)}）`
-      );
+      onToast(`${active.display_name} 已切换模型为 ${nextModel}（思考强度：${formatEffortLabel(nextEffort)}）`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '切换模型失败');
     } finally {
@@ -92,9 +100,7 @@ export function ModelEffortPopover({
     try {
       await api.updateAgentConfig(active.id, { reasoning_effort: nextEffort });
       await onAgentsUpdated();
-      onToast(
-        `${active.display_name}（${active.model_id}）思考强度已调整为：${formatEffortLabel(nextEffort)}`
-      );
+      onToast(`${active.display_name} 思考强度已切换为：${formatEffortLabel(nextEffort)}`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '切换思考强度失败');
     } finally {
@@ -129,31 +135,30 @@ export function ModelEffortPopover({
       <button
         type="button"
         className="btn btn-sm model-trigger-btn"
-        data-testid="topbar-model-trigger"
+        data-testid="composer-model-trigger"
         onClick={() => setOpen((o) => !o)}
-        title="快速切换当前 Agent 的模型与思考强度"
+        title="切换当前 Agent、模型与思考强度"
       >
         <Cpu size={12} />
-        <span className="mono" style={{ fontSize: 11.5 }}>
+        <span className="mono" style={{ fontSize: 12 }}>
           {active.model_id}
         </span>
         <span className="effort-chip">
           <Brain size={11} />
           {formatEffortLabel(active.reasoning_effort)}
         </span>
-        <ChevronDown size={12} style={{ opacity: 0.65 }} />
+        <ChevronDown size={12} style={{ opacity: 0.7 }} />
       </button>
 
       {open && (
-        <div className="model-popover-card" data-testid="topbar-model-popover">
+        <div className={`model-popover-card ${placement}`} data-testid="composer-model-popover">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <strong style={{ fontSize: 12.5 }}>模型与思考强度</strong>
             <span className="pill pill-sim" style={{ fontSize: 10.5 }}>
-              本地模板 / 可自定义
+              可自定义模型
             </span>
           </div>
 
-          {/* Agent tabs */}
           <div className="effort-segment" style={{ gridTemplateColumns: `repeat(${realAgents.length}, 1fr)` }}>
             {realAgents.map((ag) => (
               <button
@@ -174,10 +179,9 @@ export function ModelEffortPopover({
             ))}
           </div>
 
-          {/* Model selector */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-muted)' }}>
-              <span>模型 ({active.display_name})</span>
+              <span>模型（{active.display_name}）</span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                 {active.capabilities.model_available.selected_model_vision ? (
                   <>
@@ -185,7 +189,7 @@ export function ModelEffortPopover({
                   </>
                 ) : (
                   <>
-                    <EyeOff size={11} /> 仅数值/文字
+                    <EyeOff size={11} /> 仅文字与数值
                   </>
                 )}
               </span>
@@ -201,23 +205,24 @@ export function ModelEffortPopover({
                     data-testid={`popover-model-${m}`}
                     disabled={saving}
                     className={`model-option-btn ${isSel ? 'active' : ''}`}
-                    onClick={() => void handleModelChange(m)}
+                    onClick={() => handleModelChange(m)}
                   >
-                    <span className="mono" style={{ fontSize: 12, fontWeight: isSel ? 600 : 500 }}>
+                    <span className="mono" style={{ fontSize: 12, fontWeight: isSel ? 600 : 400 }}>
                       {m}
                     </span>
                     <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {mEfforts.map(formatEffortLabel).join('/')}
+                      {mEfforts.length > 0 ? mEfforts.map((e) => formatEffortLabel(e)).join('/') : '默认'}
                     </span>
                   </button>
                 );
               })}
             </div>
+
             <div style={{ display: 'flex', gap: 5, marginTop: 2 }}>
               <input
                 className="input-clean mono"
-                style={{ padding: '4px 7px', fontSize: 11.5 }}
-                placeholder="添加自定义模型 ID（实连后动态拉取）…"
+                style={{ fontSize: 11.5, padding: '4px 8px' }}
+                placeholder="输入自定义模型 ID…"
                 value={customModelInput}
                 onChange={(e) => setCustomModelInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -232,7 +237,6 @@ export function ModelEffortPopover({
                 className="btn btn-sm"
                 disabled={saving || !customModelInput.trim()}
                 onClick={() => void handleAddCustomModel()}
-                title="添加并切换到该模型 ID"
               >
                 <Plus size={12} />
                 添加
@@ -240,14 +244,11 @@ export function ModelEffortPopover({
             </div>
           </div>
 
-          {/* Reasoning effort selector */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              思考强度（控制推理深度；仍不保存或展示原始思维链）
-            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>思考强度</div>
             <div
               className="effort-segment"
-              style={{ gridTemplateColumns: `repeat(${allowedEfforts.length}, 1fr)` }}
+              style={{ gridTemplateColumns: `repeat(${Math.max(1, allowedEfforts.length)}, 1fr)` }}
             >
               {allowedEfforts.map((ef) => (
                 <button
@@ -255,13 +256,92 @@ export function ModelEffortPopover({
                   type="button"
                   data-testid={`popover-effort-${ef}`}
                   disabled={saving}
-                  className={`effort-btn ${active.reasoning_effort === ef ? 'active' : ''}`}
-                  onClick={() => void handleEffortChange(ef)}
+                  className={`effort-btn ${ef === active.reasoning_effort ? 'active' : ''}`}
+                  onClick={() => handleEffortChange(ef)}
                 >
                   {formatEffortLabel(ef)}
                 </button>
               ))}
             </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function CurrentAgentCapabilitiesMenu({
+  agent,
+  placement = 'up',
+}: {
+  agent?: AgentProfile;
+  placement?: 'up' | 'down';
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [open]);
+
+  if (!agent) return null;
+  const entries = Object.entries(agent.native_capabilities || {});
+
+  return (
+    <div ref={wrapRef} className="model-popover-wrap">
+      <button
+        type="button"
+        className="btn btn-sm btn-ghost"
+        data-testid="current-agent-menu-btn"
+        onClick={() => setOpen((o) => !o)}
+      >
+        <ShieldCheck size={13} />
+        当前 Agent 能力
+      </button>
+
+      {open && (
+        <div className={`model-popover-card ${placement}`} style={{ width: 340 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong style={{ fontSize: 12.5 }}>{agent.display_name} · 原生能力</strong>
+            <span className="pill">{agent.transport}</span>
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            原生端专用或未实测验证的能力均明确标注，不伪造已接通状态。
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 220, overflowY: 'auto' }}>
+            {entries.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>当前未声明额外原生能力。</div>
+            ) : (
+              entries.map(([key, cap]) => {
+                const meta = CAP_STATUS_LABELS[cap.status] || { label: cap.status, cls: 'pill' };
+                return (
+                  <div
+                    key={key}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '5px 8px',
+                      borderRadius: 6,
+                      background: 'var(--bg-canvas)',
+                      border: '1px solid var(--border)',
+                      fontSize: 12,
+                    }}
+                  >
+                    <span>{cap.label || key}</span>
+                    <span className={`pill ${meta.cls}`} style={{ fontSize: 10.5 }}>
+                      {meta.label}
+                    </span>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       )}

@@ -1,12 +1,13 @@
 /**
- * Unified Desktop Bridge supporting both PyWebView (Edge WebView2) and Electron shells.
- * Exposes native OS Save As dialogs, native clipboard, native theme titlebar sync, and exports folder.
+ * Unified Desktop Bridge supporting PyWebView (Edge WebView2) native Windows shell.
+ * Exposes native OS directory picker, Save As dialogs, clipboard, DWM theme sync, tray notifications & exports folder.
  */
 
 export interface DesktopBridge {
   isDesktop: boolean;
-  setTheme: (theme: 'light' | 'dark') => Promise<void>;
+  setTheme: (theme: 'light' | 'dark' | 'system') => Promise<void>;
   copyText: (text: string) => Promise<boolean>;
+  pickDirectory: (title?: string) => Promise<{ ok: boolean; canceled?: boolean; path?: string }>;
   saveRevisionImage: (
     revisionId: string,
     suggestedName?: string
@@ -16,12 +17,15 @@ export interface DesktopBridge {
     content: string
   ) => Promise<{ ok: boolean; canceled?: boolean; filePath?: string }>;
   openExportsDir: () => Promise<void>;
+  notify: (title: string, body: string, target?: { view?: string; item_id?: string }) => Promise<void>;
+  getInfo: () => Promise<Record<string, unknown>>;
 }
 
 interface PyWebViewApi {
   get_info: () => Promise<Record<string, unknown>>;
   set_theme: (theme: string) => Promise<Record<string, unknown>>;
   copy_text: (text: string) => Promise<{ ok: boolean }>;
+  pick_directory?: (title?: string) => Promise<{ ok: boolean; canceled?: boolean; path?: string }>;
   save_revision_image: (
     revisionId: string,
     suggestedName?: string
@@ -31,6 +35,7 @@ interface PyWebViewApi {
     content: string
   ) => Promise<{ ok: boolean; canceled?: boolean; filePath?: string }>;
   open_exports_dir: () => Promise<Record<string, unknown>>;
+  notify?: (title: string, body: string, targetJson?: string) => Promise<Record<string, unknown>>;
 }
 
 declare global {
@@ -53,6 +58,12 @@ export function getDesktopBridge(): DesktopBridge | null {
         const res = await pyApi.copy_text(text).catch(() => ({ ok: false }));
         return Boolean(res?.ok);
       },
+      async pickDirectory(title = '选择本地科研项目目录') {
+        if (pyApi.pick_directory) {
+          return pyApi.pick_directory(title);
+        }
+        return { ok: false, canceled: true };
+      },
       async saveRevisionImage(revisionId, suggestedName) {
         return pyApi.save_revision_image(revisionId, suggestedName);
       },
@@ -62,28 +73,15 @@ export function getDesktopBridge(): DesktopBridge | null {
       async openExportsDir() {
         await pyApi.open_exports_dir().catch(() => undefined);
       },
-    };
-  }
-
-  const elApi = window.workbenchDesktop;
-  if (elApi?.isDesktop) {
-    return {
-      isDesktop: true,
-      async setTheme(theme) {
-        await elApi.setTheme(theme).catch(() => undefined);
+      async notify(title, body, target) {
+        if (pyApi.notify) {
+          await pyApi.notify(title, body, target ? JSON.stringify(target) : '').catch(() => undefined);
+        }
       },
-      async copyText(text) {
-        const res = await elApi.copyText(text).catch(() => ({ ok: false }));
-        return Boolean(res?.ok);
-      },
-      saveRevisionImage: (revisionId, suggestedName) =>
-        elApi.saveRevisionImage(revisionId, suggestedName),
-      saveExportFile: (filename, content) => elApi.saveExportFile(filename, content),
-      async openExportsDir() {
-        await elApi.openExportsDir().catch(() => undefined);
+      async getInfo() {
+        return pyApi.get_info().catch(() => ({}));
       },
     };
   }
-
   return null;
 }

@@ -1,4 +1,4 @@
-"""FastAPI application factory & loopback-only entry point."""
+"""Workspace runtime manager + FastAPI application factory (M0 + Round 2 v0.3.1)."""
 
 from __future__ import annotations
 
@@ -20,39 +20,95 @@ from .config import (
 from .db import Database
 from .mcp.tools import MCPToolFacade
 from .security import SnapshotStore, is_valid_loopback_host, is_valid_loopback_origin
-from .seed import seed_synthetic_workspace
+from .seed import ensure_agent_profiles, seed_synthetic_workspace
+from .services.dispatch_engine import DispatchEngine
+from .services.inbox_records import InboxAndRecordsService
+from .services.project_service import ProjectService
 from .services.review_engine import ReviewEngine
 
 
-def create_app(runtime_paths: RuntimePaths | None = None, *, seed: bool = True) -> FastAPI:
+class WorkspaceContext:
+    """Holds physically isolated Real vs Demo workspace handles (zero cross-contamination)."""
+
+    def __init__(self, base_paths: RuntimePaths, *, initial_mode: str = "real", seed_initial_demo: bool = False) -> None:
+        self.base_paths = base_paths
+        self.base_paths.ensure_dirs()
+        self._handles: dict[str, dict] = {}
+        self.current_mode = "demo" if (initial_mode == "demo" or seed_initial_demo) else "real"
+        self._ensure_mode_loaded(self.current_mode, seed_demo=(self.current_mode == "demo"))
+
+    def _ensure_mode_loaded(self, mode: str, *, seed_demo: bool = False) -> dict:
+        if mode in self._handles:
+            return self._handles[mode]
+        paths = self.base_paths.for_mode(mode)
+        paths.ensure_dirs()
+        db = Database(paths.db_path)
+        snapshots = SnapshotStore(paths.snapshots_dir)
+        if mode == "demo" and seed_demo:
+            seed_synthetic_workspace(db, snapshots)
+        else:
+            ensure_agent_profiles(db)
+
+        engine = ReviewEngine(db, snapshots)
+        registry = AgentRegistry(db)
+        mcp_facade = MCPToolFacade(engine)
+        projects = ProjectService(db)
+        inbox_records = InboxAndRecordsService(db)
+        dispatch = DispatchEngine(db, inbox_records)
+
+        bundle = {
+            "mode": mode,
+            "paths": paths,
+            "db": db,
+            "snapshots": snapshots,
+            "engine": engine,
+            "registry": registry,
+            "mcp_facade": mcp_facade,
+            "projects": projects,
+            "inbox_records": inbox_records,
+            "dispatch": dispatch,
+        }
+        self._handles[mode] = bundle
+        return bundle
+
+    def switch_mode(self, mode: str) -> dict:
+        target = "demo" if mode == "demo" else "real"
+        self.current_mode = target
+        return self._ensure_mode_loaded(target, seed_demo=(target == "demo"))
+
+    @property
+    def active(self) -> dict:
+        return self._ensure_mode_loaded(self.current_mode, seed_demo=(self.current_mode == "demo"))
+
+
+def create_app(
+    runtime_paths: RuntimePaths | None = None,
+    *,
+    seed: bool = True,
+    initial_mode: str | None = None,
+) -> FastAPI:
     paths = runtime_paths or RuntimePaths()
-    paths.ensure_dirs()
-
-    db = Database(paths.db_path)
-    snapshots = SnapshotStore(paths.snapshots_dir)
-    if seed:
-        seed_synthetic_workspace(db, snapshots)
-
-    engine = ReviewEngine(db, snapshots)
-    registry = AgentRegistry(db)
-    mcp_facade = MCPToolFacade(engine)
+    # Backward compatibility: create_app(seed=True) starts in 'demo' mode for existing M0 tests;
+    # create_app(seed=False) or initial_mode='real' starts in clean Real Workspace with ZERO fake projects!
+    mode = initial_mode or ("demo" if seed else "real")
+    ctx = WorkspaceContext(paths, initial_mode=mode, seed_initial_demo=(mode == "demo" and seed))
 
     app = FastAPI(
-        title="MIRA — Multi-agent Inspection for Research Artifacts (M0)",
-        version="0.1.0",
+        title="MIRA — Multi-agent Inspection for Research Artifacts (v0.2.0)",
+        version="0.2.0",
         docs_url="/api/docs",
         redoc_url=None,
     )
 
-    # Expose internals on app.state for tests and introspection
-    app.state.paths = paths
-    app.state.db = db
-    app.state.snapshots = snapshots
-    app.state.engine = engine
-    app.state.registry = registry
-    app.state.mcp_facade = mcp_facade
+    # Expose handles on app.state (both dynamic ctx and active shortcuts for tests/desktop bridge)
+    app.state.ctx = ctx
+    app.state.paths = ctx.active["paths"]
+    app.state.db = ctx.active["db"]
+    app.state.snapshots = ctx.active["snapshots"]
+    app.state.engine = ctx.active["engine"]
+    app.state.registry = ctx.active["registry"]
+    app.state.mcp_facade = ctx.active["mcp_facade"]
 
-    # Strict loopback Host / Origin / local session middleware (Section 3)
     @app.middleware("http")
     async def loopback_security_middleware(request: Request, call_next):
         host_hdr = request.headers.get("host")
@@ -69,7 +125,6 @@ def create_app(runtime_paths: RuntimePaths | None = None, *, seed: bool = True) 
                 content={"ok": False, "detail": f"拒绝跨站 Origin 访问: {origin_hdr}"},
             )
 
-        # Require local session token on all mutating /api requests
         if request.url.path.startswith("/api/") and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             header_tok = request.headers.get("x-workbench-session")
             cookie_tok = request.cookies.get("workbench_session")
@@ -85,9 +140,8 @@ def create_app(runtime_paths: RuntimePaths | None = None, *, seed: bool = True) 
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         return response
 
-    app.include_router(build_router(db, engine, registry, mcp_facade, paths))
+    app.include_router(build_router(ctx, app))
 
-    # Serve built React frontend cleanly when frontend/dist exists
     if FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "index.html").exists():
         assets_dir = FRONTEND_DIST_DIR / "assets"
         if assets_dir.exists():
@@ -105,7 +159,7 @@ def create_app(runtime_paths: RuntimePaths | None = None, *, seed: bool = True) 
     return app
 
 
-app = create_app()
+app = create_app(seed=False, initial_mode="real")
 
 
 def main() -> None:

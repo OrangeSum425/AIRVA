@@ -1,5 +1,18 @@
-export type WorkbenchTab = 'results' | 'chat' | 'history' | 'settings';
+export type PrimaryView =
+  | 'overview'
+  | 'dispatch'
+  | 'results'
+  | 'chat'
+  | 'history'
+  | 'inbox'
+  | 'records'
+  | 'project_settings'
+  | 'settings';
+
+export type WorkbenchTab = PrimaryView;
+export type ThemePreference = 'light' | 'dark' | 'system';
 export type ThemeMode = 'light' | 'dark';
+export type WorkspaceMode = 'real' | 'demo';
 
 export interface VariableDef {
   symbol: string;
@@ -303,6 +316,12 @@ export interface TaskStateResponse {
   mode_notice: string;
 }
 
+export interface NativeCapabilityEntry {
+  status: 'verified' | 'pending_verify' | 'native_only' | 'policy_blocked' | 'unsupported';
+  label?: string;
+  note?: string;
+}
+
 export interface AgentProfile {
   id: string;
   display_name: string;
@@ -318,23 +337,25 @@ export interface AgentProfile {
   supported_efforts: string[];
   supported_efforts_by_model: Record<string, string[]>;
   capabilities: {
-    protocol_support: Record<string, boolean>;
-    model_available: Record<string, boolean>;
+    protocol_supported: Record<string, boolean>;
+    model_available: {
+      selected_model: string;
+      selected_model_vision: boolean;
+      vision_models: string[];
+    };
+    policy_allowed: Record<string, boolean>;
     verified_local_isolation: boolean;
   };
+  native_capabilities?: Record<string, NativeCapabilityEntry>;
+  outbound_policy: Record<string, unknown>;
   probe_status: string;
-  probe_version: string | null;
+  probe_version?: string | null;
   probe_message: string;
-  can_dispatch_real_task: boolean;
-  outbound_policy: {
-    allow_external_send?: boolean;
-    allowed_materials?: string[];
-    require_explicit_approval?: boolean;
-  };
+  last_probed_at?: string | null;
   is_simulated: boolean;
+  can_dispatch_real_task: boolean;
   missing_requirements: string[];
   notes: string;
-  updated_at: string;
 }
 
 export interface ChatMessage {
@@ -355,16 +376,270 @@ export interface ChatMessage {
   created_at: string;
 }
 
+// =========================================================================
+// Round 2 Domain Models (Projects, Sessions, Dispatches, Approvals, Records)
+// =========================================================================
+
+export interface PathConflict {
+  kind: 'same_root' | 'nested_child' | 'nested_parent' | 'junction_alias' | 'shared_readonly';
+  severity: 'blocking' | 'warning' | 'info';
+  other_project_id: string;
+  other_project_name: string;
+  message: string;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  research_question: string;
+  delivery_scope: string;
+  authorized_root: string;
+  status: string;
+  is_pinned: boolean;
+  is_archived: boolean;
+  is_demo: boolean;
+  readonly_inputs: string[];
+  output_dir: string;
+  instruction_source: string;
+  default_agent_id: string;
+  model_prefs: Record<string, unknown>;
+  allowed_tools: string[];
+  outbound_scope: Record<string, unknown>;
+  config_version: number;
+  last_task_id?: string | null;
+  last_session_id?: string | null;
+  task_count: number;
+  running_count: number;
+  pending_approvals: number;
+  record_count: number;
+  status_label: string;
+  path_conflicts: PathConflict[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SessionSummary {
+  id: string;
+  session_kind: 'main_dispatch' | 'direct_agent' | 'sub_agent';
+  agent_profile_id: string;
+  model_id: string;
+  reasoning_effort: string;
+  status: string;
+  resume_capability: 'live_resume' | 'history_only' | 'manual_handoff';
+  title: string;
+  updated_at: string;
+}
+
+export interface ProjectTaskItem {
+  id: string;
+  project_id: string;
+  title: string;
+  research_question: string;
+  state: string;
+  review_snapshot_id: string;
+  artifact_count: number;
+  latest_dispatch?: {
+    id: string;
+    plan_version: number;
+    status: string;
+    progress_summary: string;
+    goal_text: string;
+  } | null;
+  sessions: SessionSummary[];
+  updated_at: string;
+}
+
+export interface SessionViewState {
+  session_id: string;
+  draft_text: string;
+  scroll_offset: number;
+  selected_artifact_id: string;
+  selected_revision_id: string;
+  selected_object_id: string;
+  panel_state: Record<string, unknown>;
+  updated_at?: string;
+}
+
+export interface SessionDetailResponse {
+  session: SessionSummary & {
+    project_id: string;
+    task_id: string;
+    bound_root: string;
+    current_project_root: string;
+    binding_valid: boolean;
+    provider_session_ref: string;
+    is_simulated: boolean;
+  };
+  view: SessionViewState;
+  messages: ChatMessage[];
+}
+
+export interface DispatchStep {
+  id: string;
+  step_key: string;
+  title: string;
+  step_kind: string;
+  branch_key: string;
+  depends_on?: string[];
+  agent_profile_id?: string | null;
+  bound_role: string;
+  run_id?: string | null;
+  expected_deliverable?: string;
+  output?: Record<string, unknown>;
+  status: string;
+  retry_count?: number;
+  updated_at?: string;
+}
+
+export interface ApprovalItem {
+  id: string;
+  project_id: string;
+  project_name: string;
+  task_id: string;
+  dispatch_id?: string | null;
+  step_id?: string | null;
+  session_id?: string | null;
+  run_id?: string | null;
+  category: 'execution_permission' | 'scientific_ruling' | 'release_decision';
+  category_label: string;
+  title: string;
+  summary: string;
+  requestor_role: string;
+  requestor_agent_id?: string | null;
+  target_snapshot_id?: string;
+  working_dir?: string;
+  action_detail?: Record<string, unknown>;
+  affected_files?: string[];
+  outbound_target?: string;
+  expected_side_effects?: string;
+  evidence_context?: Record<string, unknown>;
+  options?: string[];
+  status: string;
+  status_label: string;
+  decision_choice?: string | null;
+  decision_reason?: string | null;
+  decided_by?: string | null;
+  decided_at?: string | null;
+  execution_result?: Record<string, unknown> | null;
+  expires_at?: string | null;
+  version: number;
+  created_at: string;
+}
+
+export interface DispatchFinalSummary {
+  headline?: string;
+  conclusion?: string;
+  answer?: string;
+  formula_tex?: string;
+  correction_trace?: string;
+  blocked_reason?: string;
+  review_status?: string;
+  limitations?: string[];
+  unverified_gaps?: string[];
+  untouched_artifacts?: string[];
+  evidence_links?: Array<{ label: string; artifact_id?: string; revision_id?: string; evidence_ref?: string }>;
+  agents_invoked?: string[];
+  subsession_opened_count?: number;
+  manual_relay_count?: number;
+}
+
+export interface DispatchRecord {
+  id: string;
+  project_id: string;
+  task_id: string;
+  main_session_id?: string | null;
+  goal_text: string;
+  mode: 'auto_dispatch' | 'direct_agent';
+  lead_agent_id?: string | null;
+  pinned_agent_id?: string | null;
+  plan_version: number;
+  status: string;
+  progress_summary: string;
+  final_summary: DispatchFinalSummary;
+  dissent: Array<string | Record<string, unknown>>;
+  unverified: string[];
+  subsession_opened_count: number;
+  manual_relay_count: number;
+  steps: DispatchStep[];
+  approvals: ApprovalItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchRecordItem {
+  id: string;
+  project_id: string;
+  task_id?: string | null;
+  source_session_id?: string | null;
+  record_type: string;
+  question: string;
+  statement: string;
+  assumptions: string[];
+  limitations: string[];
+  decision_reason: string;
+  status: 'verified' | 'pending_verify' | 'rejected' | 'needs_reverify';
+  status_label: string;
+  evidence_version: string;
+  evidence_sha256: string;
+  artifact_id?: string | null;
+  revision_id?: string | null;
+  owner: string;
+  supersedes_id?: string | null;
+  needs_reverify_reason?: string | null;
+  upstream: Array<{ id: string; statement: string; status: string; relation_type: string }>;
+  downstream: Array<{ id: string; statement: string; status: string; relation_type: string }>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RecordImpactResponse {
+  record: ResearchRecordItem;
+  downstream_affected: Array<{
+    id: string;
+    project_id: string;
+    record_type: string;
+    question: string;
+    statement: string;
+    decision_reason: string;
+    status: string;
+    needs_reverify_reason?: string | null;
+    depth: number;
+    relation_type: string;
+  }>;
+  cross_project_citations: Array<Record<string, unknown>>;
+}
+
+export interface CrossProjectRef {
+  id: string;
+  source_project_id: string;
+  source_record_id?: string | null;
+  source_artifact_id?: string | null;
+  source_revision_id?: string | null;
+  source_sha256: string;
+  target_project_id: string;
+  target_task_id: string;
+  recipient_agent_id?: string | null;
+  visible_summary: string;
+  status: 'active' | 'source_updated' | 'revoked';
+  source_changed: boolean;
+  authorized_by: string;
+  created_at: string;
+  revoked_at?: string | null;
+}
+
 export interface UIPersistedState {
   project_id?: string;
   task_id?: string;
+  session_id?: string;
   artifact_id?: string;
   revision_id?: string;
   selected_object_id?: string | null;
-  active_tab?: WorkbenchTab;
-  theme?: ThemeMode;
   left_width?: number;
   right_width?: number;
+  theme?: ThemePreference;
   worklog_open?: boolean;
+  active_tab?: PrimaryView;
   active_agent_id?: string;
+  close_behavior?: 'tray_when_active' | 'always_tray';
+  notifications_enabled?: boolean;
 }

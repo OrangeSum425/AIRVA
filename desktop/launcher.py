@@ -1,14 +1,15 @@
-"""MIRA — Native Windows Desktop Application Launcher (M0).
+"""MIRA — Native Windows Desktop Application Launcher (v0.2.0 · Round 2).
 
 Multi-agent Inspection for Research Artifacts.
-Runs the local-first FastAPI + SQLite + 4-Agent backend in-process on an ephemeral
-loopback port and opens a native OS desktop window powered by Microsoft Edge WebView2
-(zero browser URL bar, zero browser tabs, native Save As dialogs, native clipboard,
-synchronized Windows light/dark titlebar, persisted window geometry).
-
-Usage:
-    python desktop/launcher.py
-    python desktop/launcher.py --smoke-test --capture-dir runtime/smoke_captures
+Native Edge WebView2 desktop shell featuring:
+- User data physically separated from installation dir (%LOCALAPPDATA%\\MIRA\\)
+- Clean real workspace cold start (zero fake projects) + isolated Demo workspace
+- Per-user Win32 single-instance lock bringing existing window to front on second launch
+- Pre-paint dark/light/system theme initialization (zero dark-start white flash)
+- System tray (pystray) with close-vs-quit lifecycle (keeps running when tasks/approvals active)
+- Configurable Windows tray notifications (no sensitive body/paths by default)
+- Native Windows Folder Picker, Save As dialogs, clipboard, DWM titlebar sync, custom .ico
+- Graceful diagnostic error dialog (never blank white screen)
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.wintypes as wintypes
+import hashlib
 import json
 import os
 import secrets
@@ -23,16 +25,22 @@ import socket
 import sys
 import threading
 import time
+import traceback
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 import uvicorn
 import webview
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-BACKEND_DIR = REPO_ROOT / "backend"
-if str(BACKEND_DIR) not in sys.path:
-    sys.path.insert(0, str(BACKEND_DIR))
+# Support both source execution and PyInstaller frozen bundle
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    BUNDLE_ROOT = Path(sys._MEIPASS)
+else:
+    BUNDLE_ROOT = Path(__file__).resolve().parent.parent
+    BACKEND_DIR = BUNDLE_ROOT / "backend"
+    if str(BACKEND_DIR) not in sys.path:
+        sys.path.insert(0, str(BACKEND_DIR))
 
 
 def find_free_loopback_port() -> int:
@@ -41,8 +49,67 @@ def find_free_loopback_port() -> int:
         return int(s.getsockname()[1])
 
 
+def show_diagnostic_error(title: str, message: str, log_dir: Path | None = None) -> None:
+    diag_id = secrets.token_hex(4).upper()
+    full_msg = f"{message}\n\n诊断编号：MIRA-{diag_id}"
+    if log_dir:
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_file = log_dir / "diagnostics.log"
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] MIRA-{diag_id} {title}\n{message}\n")
+            full_msg += f"\n日志路径：{log_file}"
+        except Exception:
+            pass
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(0, full_msg, title, 0x10)
+            return
+        except Exception:
+            pass
+    print(f"[{title}] {full_msg}", file=sys.stderr)
+
+
+def detect_windows_prefers_dark() -> bool:
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            return int(val) == 0
+    except Exception:
+        return True
+
+
+def read_persisted_theme_is_dark(db_path: Path) -> bool:
+    """Read saved theme preference from SQLite BEFORE creating WebView2 to prevent white flash."""
+    try:
+        if db_path.exists():
+            import sqlite3
+
+            conn = sqlite3.connect(str(db_path), timeout=2.0)
+            row = conn.execute("SELECT value_json FROM ui_state WHERE key = 'workspace_view'").fetchone()
+            conn.close()
+            if row:
+                data = json.loads(row[0])
+                pref = data.get("theme", "dark")
+                if pref == "light":
+                    return False
+                if pref == "dark":
+                    return True
+                if pref == "system":
+                    return detect_windows_prefers_dark()
+    except Exception:
+        pass
+    return True  # Default executive dark theme
+
+
 def set_windows_clipboard_text(text: str) -> bool:
-    """Write Unicode text directly to the native Windows clipboard via Win32 ctypes."""
     if sys.platform != "win32":
         return False
     CF_UNICODETEXT = 13
@@ -84,7 +151,7 @@ def set_windows_clipboard_text(text: str) -> bool:
         user32.CloseClipboard()
 
 
-def _find_window_hwnd(title_substring: str) -> int | None:
+def _find_window_hwnd(title_substring: str, include_hidden: bool = False) -> int | None:
     if sys.platform != "win32":
         return None
     user32 = ctypes.windll.user32
@@ -92,7 +159,7 @@ def _find_window_hwnd(title_substring: str) -> int | None:
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def enum_proc(hwnd: int, _lparam: int) -> bool:
-        if user32.IsWindowVisible(hwnd):
+        if include_hidden or user32.IsWindowVisible(hwnd):
             length = user32.GetWindowTextLengthW(hwnd)
             if length > 0:
                 buf = ctypes.create_unicode_buffer(length + 1)
@@ -105,18 +172,30 @@ def _find_window_hwnd(title_substring: str) -> int | None:
     return found[0] if found else None
 
 
-def apply_windows_titlebar_theme(title_substring: str, dark: bool) -> bool:
-    """Sync native Win10/11 titlebar light/dark mode via DwmSetWindowAttribute + frame repaint."""
+def bring_window_to_front(title_substring: str) -> bool:
     if sys.platform != "win32":
         return False
-    hwnd = _find_window_hwnd(title_substring)
+    hwnd = _find_window_hwnd(title_substring, include_hidden=True)
+    if not hwnd:
+        return False
+    user32 = ctypes.windll.user32
+    SW_RESTORE = 9
+    user32.ShowWindow(hwnd, SW_RESTORE)
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
+def apply_windows_titlebar_theme(title_substring: str, dark: bool) -> bool:
+    if sys.platform != "win32":
+        return False
+    hwnd = _find_window_hwnd(title_substring, include_hidden=True)
     if not hwnd:
         return False
     value = ctypes.c_int(1 if dark else 0)
     dwmapi = ctypes.windll.dwmapi
     user32 = ctypes.windll.user32
     applied = False
-    for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 1903+)
+    for attr in (20, 19):
         hr = dwmapi.DwmSetWindowAttribute(
             wintypes.HWND(hwnd),
             ctypes.c_uint(attr),
@@ -127,14 +206,32 @@ def apply_windows_titlebar_theme(title_substring: str, dark: bool) -> bool:
             applied = True
             break
     if applied:
-        # Trigger immediate non-client titlebar repaint
-        SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0020  # NOSIZE | NOMOVE | NOZORDER | FRAMECHANGED
+        SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0020
         user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0, SWP_FLAGS)
     return applied
 
 
+def apply_windows_app_icon(title_substring: str, ico_path: Path) -> bool:
+    if sys.platform != "win32" or not ico_path.exists():
+        return False
+    hwnd = _find_window_hwnd(title_substring, include_hidden=True)
+    if not hwnd:
+        return False
+    user32 = ctypes.windll.user32
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x0010
+    LR_DEFAULTSIZE = 0x0040
+    WM_SETICON = 0x0080
+    hicon_big = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 48, 48, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+    hicon_small = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+    if hicon_big:
+        user32.SendMessageW(hwnd, WM_SETICON, 1, hicon_big)
+    if hicon_small:
+        user32.SendMessageW(hwnd, WM_SETICON, 0, hicon_small)
+    return bool(hicon_big or hicon_small)
+
+
 def capture_window_screenshot(title_substring: str, out_path: Path) -> bool:
-    """Capture the real native desktop window via Win32 PrintWindow (works even if partially covered)."""
     if sys.platform != "win32":
         return False
     from PIL import Image
@@ -157,7 +254,6 @@ def capture_window_screenshot(title_substring: str, out_path: Path) -> bool:
     old_obj = gdi32.SelectObject(mfc_dc, bitmap)
 
     try:
-        # PW_RENDERFULLCONTENT = 2 captures hardware-accelerated WebView2 reliably!
         ok = user32.PrintWindow(hwnd, mfc_dc, 2)
         if not ok:
             ok = user32.PrintWindow(hwnd, mfc_dc, 0)
@@ -180,10 +276,10 @@ def capture_window_screenshot(title_substring: str, out_path: Path) -> bool:
         bmi = BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bmi.biWidth = width
-        bmi.biHeight = -height  # top-down DIB
+        bmi.biHeight = -height
         bmi.biPlanes = 1
         bmi.biBitCount = 32
-        bmi.biCompression = 0  # BI_RGB
+        bmi.biCompression = 0
 
         buf = ctypes.create_string_buffer(width * height * 4)
         gdi32.GetDIBits(mfc_dc, bitmap, 0, height, buf, ctypes.byref(bmi), 0)
@@ -198,31 +294,110 @@ def capture_window_screenshot(title_substring: str, out_path: Path) -> bool:
         user32.ReleaseDC(hwnd, hwnd_dc)
 
 
+class SingleInstanceGuard:
+    """Per-user Win32 Named Mutex + loopback wake helper (T21)."""
+
+    def __init__(self, data_root: Path) -> None:
+        self._data_root = data_root.resolve()
+        self._wake_file = self._data_root / "instance_wake.json"
+        digest = hashlib.sha256(str(self._data_root).lower().encode("utf-8")).hexdigest()[:12]
+        self._mutex_name = f"Local\\MIRA_Desktop_SingleInstance_{digest}"
+        self._handle: int | None = None
+
+    def try_acquire(self) -> bool:
+        if sys.platform != "win32":
+            return True
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        handle = kernel32.CreateMutexW(None, False, self._mutex_name)
+        err = kernel32.GetLastError()
+        ERROR_ALREADY_EXISTS = 183
+        if err == ERROR_ALREADY_EXISTS:
+            if handle:
+                kernel32.CloseHandle(handle)
+            return False
+        self._handle = handle
+        return True
+
+    def write_wake_info(self, port: int, wake_token: str) -> None:
+        self._data_root.mkdir(parents=True, exist_ok=True)
+        self._wake_file.write_text(
+            json.dumps({"port": port, "wake_token": wake_token, "pid": os.getpid()}),
+            encoding="utf-8",
+        )
+
+    def wake_existing_instance(self, title_substring: str) -> bool:
+        # Try loopback wake endpoint first (handles hidden-in-tray window reliably!)
+        try:
+            if self._wake_file.exists():
+                info = json.loads(self._wake_file.read_text(encoding="utf-8"))
+                port = int(info["port"])
+                tok = str(info["wake_token"])
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/__mira_wake",
+                    data=json.dumps({"wake_token": tok}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    if resp.status == 200:
+                        return True
+        except Exception:
+            pass
+        return bring_window_to_front(title_substring)
+
+    def release(self) -> None:
+        try:
+            if self._wake_file.exists():
+                self._wake_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+        if sys.platform == "win32" and self._handle:
+            ctypes.windll.kernel32.CloseHandle(self._handle)
+            self._handle = None
+
+
 class DesktopApi:
     """Native OS bridge exposed to the desktop UI via window.pywebview.api."""
 
-    def __init__(self, app_state: Any, port: int, session_token: str, window_title: str) -> None:
-        self._app_state = app_state
+    def __init__(
+        self,
+        fastapi_app_or_state: Any,
+        port: int,
+        session_token: str,
+        window_title: str,
+        tray_holder: dict[str, Any] | None = None,
+    ) -> None:
+        self._app_or_state = fastapi_app_or_state
         self._port = port
         self._session_token = session_token
         self._window_title = window_title
+        self._tray_holder = tray_holder if tray_holder is not None else {}
         self._window: webview.Window | None = None
+
+    @property
+    def _state(self) -> Any:
+        return getattr(self._app_or_state, "state", self._app_or_state)
 
     def attach_window(self, window: webview.Window) -> None:
         self._window = window
 
     def get_info(self) -> dict[str, Any]:
+        from app.config import APP_VERSION
+
         return {
             "isDesktop": True,
             "shell": "pywebview-edgechromium",
             "platform": sys.platform,
-            "appVersion": "0.1.0",
+            "appVersion": APP_VERSION,
             "apiBaseUrl": f"http://127.0.0.1:{self._port}",
             "sessionToken": self._session_token,
+            "dataDir": str(self._state.paths.base_dir),
         }
 
     def set_theme(self, theme: str) -> dict[str, Any]:
-        is_dark = theme == "dark"
+        is_dark = detect_windows_prefers_dark() if theme == "system" else (theme == "dark")
         applied = apply_windows_titlebar_theme(self._window_title, is_dark)
         return {"ok": True, "theme": "dark" if is_dark else "light", "titlebarSynced": applied}
 
@@ -230,11 +405,34 @@ class DesktopApi:
         ok = set_windows_clipboard_text(str(text or ""))
         return {"ok": ok}
 
+    def pick_directory(self, title: str = "选择本地科研项目目录") -> dict[str, Any]:
+        if not self._window:
+            return {"ok": False, "canceled": True}
+        folder_dialog = getattr(getattr(webview, "FileDialog", None), "FOLDER", getattr(webview, "FOLDER_DIALOG", 30))
+        result = self._window.create_file_dialog(folder_dialog)
+        if not result:
+            return {"ok": False, "canceled": True}
+        chosen = result[0] if isinstance(result, (list, tuple)) else str(result)
+        return {"ok": True, "path": str(chosen)}
+
+    def notify(self, title: str, body: str, target_json: str = "") -> dict[str, Any]:
+        tray = self._tray_holder.get("icon")
+        if tray is not None:
+            try:
+                # Safe non-sensitive notification (no private file paths or body leaks)
+                safe_title = (str(title) or "MIRA")[:60]
+                safe_body = (str(body) or "有新的待处理事项")[:120]
+                tray.notify(safe_body, safe_title)
+                return {"ok": True}
+            except Exception:
+                pass
+        return {"ok": False}
+
     def save_revision_image(self, revision_id: str, suggested_name: str = "") -> dict[str, Any]:
         from app.services.review_engine import ActionError
 
         try:
-            raw_bytes, _media_type, default_name = self._app_state.engine.get_revision_content_bytes(revision_id)
+            raw_bytes, _media_type, default_name = self._state.engine.get_revision_content_bytes(revision_id)
         except ActionError as exc:
             return {"ok": False, "detail": exc.message}
 
@@ -270,7 +468,7 @@ class DesktopApi:
         return {"ok": True, "filePath": str(target_path)}
 
     def open_exports_dir(self) -> dict[str, Any]:
-        exports_dir = self._app_state.paths.exports_dir
+        exports_dir = self._state.paths.exports_dir
         exports_dir.mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32":
             os.startfile(str(exports_dir))  # noqa: S606
@@ -282,14 +480,14 @@ def load_window_geometry(state_file: Path) -> dict[str, Any]:
         if state_file.exists():
             d = json.loads(state_file.read_text(encoding="utf-8"))
             return {
-                "width": max(960, min(2200, int(d.get("width", 1400)))),
-                "height": max(660, min(1400, int(d.get("height", 880)))),
+                "width": max(960, min(2200, int(d.get("width", 1366)))),
+                "height": max(660, min(1400, int(d.get("height", 820)))),
                 "x": int(d["x"]) if isinstance(d.get("x"), (int, float)) else None,
                 "y": int(d["y"]) if isinstance(d.get("y"), (int, float)) else None,
             }
     except Exception:
         pass
-    return {"width": 1400, "height": 880, "x": None, "y": None}
+    return {"width": 1366, "height": 820, "x": None, "y": None}
 
 
 def save_window_geometry(window: webview.Window, state_file: Path) -> None:
@@ -306,13 +504,40 @@ def save_window_geometry(window: webview.Window, state_file: Path) -> None:
         pass
 
 
+def start_system_tray(
+    ico_path: Path,
+    png_path: Path,
+    on_show: Any,
+    on_quit: Any,
+    tray_holder: dict[str, Any],
+) -> None:
+    """Start Windows system tray icon on a background daemon thread (T21)."""
+    try:
+        import pystray
+        from PIL import Image
+
+        img_src = png_path if png_path.exists() else ico_path
+        image = Image.open(img_src) if img_src.exists() else Image.new("RGBA", (32, 32), (241, 188, 89, 255))
+
+        menu = pystray.Menu(
+            pystray.MenuItem("显示 MIRA", lambda _icon, _item: on_show(), default=True),
+            pystray.MenuItem("退出 MIRA", lambda _icon, _item: on_quit()),
+        )
+        icon = pystray.Icon("MIRA", image, "MIRA · 多 Agent 科研协作工作台", menu)
+        tray_holder["icon"] = icon
+        t = threading.Thread(target=icon.run, name="mira-tray", daemon=True)
+        t.start()
+    except Exception:
+        pass
+
+
 def run_desktop_smoke(
     window: webview.Window,
     title_substring: str,
     capture_dir: Path | None,
     result_holder: dict[str, Any],
 ) -> None:
-    """Execute end-to-end verification inside the live native Windows WebView2 desktop window."""
+    """Comprehensive Round 2 Desktop Verification across Dark/Light/Narrow + T26/T27/T29/T30."""
     report: dict[str, Any] = {"passed": True, "checks": [], "screenshots": [], "errors": []}
 
     def js(code: str) -> Any:
@@ -332,214 +557,211 @@ def run_desktop_smoke(
             report["screenshots"].append(str(out))
 
     try:
-        # Wait for React UI & desktop bridge readiness
-        for _ in range(50):
-            ready = js("Boolean(document.querySelector('[data-testid=\"claim-statement\"]'))")
+        # Wait for React UI mount
+        for _ in range(60):
+            ready = js("Boolean(document.querySelector('[data-testid=\"main-nav-rail\"]'))")
             if ready:
                 break
             time.sleep(0.2)
 
-        # Install runtime error trap
         js("window.__smokeErrors = []; window.addEventListener('error', e => window.__smokeErrors.push(e.message));")
 
-        # 1. Initial load on N2 inside Desktop Window
-        init = js("""(() => ({
-            isDesktop: Boolean(window.pywebview && window.pywebview.api),
-            claim: document.querySelector('[data-testid="claim-statement"]')?.textContent || '',
-            replayBadge: document.querySelector('[data-testid="replay-mode-badge"]')?.textContent || '',
-            worklogVisible: Boolean(document.querySelector('[data-testid="worklog-panel"]')),
-            hasKatex: document.querySelectorAll('.katex').length > 0,
-            imgLoaded: Boolean(document.querySelector('.figure-img')?.complete && document.querySelector('.figure-img')?.naturalWidth > 0),
-            leftSidebarInline: Boolean(document.querySelector('.left-sidebar') && !document.querySelector('.left-sidebar')?.classList.contains('drawer-open')),
-        }))()""")
-        record(
-            "D01_desktop_initial_n2",
-            bool(init and init["isDesktop"] and "P₁" in init["claim"] and "模拟" in init["replayBadge"]
-                 and not init["worklogVisible"] and init["hasKatex"] and init["imgLoaded"] and init["leftSidebarInline"]),
-            init,
-        )
-        snap("01_desktop_n2_default")
-
-        # 2. Click P1 on N2
-        js("document.querySelector('[data-testid=\"anchor-pin-pmt_1\"]')?.click()")
-        time.sleep(0.3)
-        n2_sel = js("""(() => ({
-            hud: document.querySelector('[data-testid="selected-point-hud"]')?.textContent || '',
-            rowSelected: document.querySelector('[data-testid="data-row-pmt_1"]')?.classList.contains('selected-row') || false,
-        }))()""")
-        record("D02_n2_select_p1", bool("pmt_1" in n2_sel["hud"] and "0.842" in n2_sel["hud"] and n2_sel["rowSelected"]), n2_sel)
-        snap("02_desktop_n2_p1_selected")
-
-        # 3. Switch to N1 -> P1 synced + no formula overflow
-        js("document.querySelector('[data-testid=\"nav-artifact-N1\"]')?.click()")
-        time.sleep(0.4)
-        n1_sync = js("""(() => {
-            const box = document.querySelector('[data-testid="formula-rendered"]');
+        # 1. Clean Real Cold Start + Zero Fake Projects + Zero Glassmorphism + Dark Default (#141414)
+        cold = js("""(() => {
+            const sheets = Array.from(document.styleSheets);
+            let glassRules = 0;
+            for (const s of sheets) {
+                try {
+                    for (const r of Array.from(s.cssRules || [])) {
+                        const t = r.cssText || '';
+                        if (t.includes('backdrop-filter') && !t.includes('none')) glassRules++;
+                    }
+                } catch (e) {}
+            }
             return {
-                hud: document.querySelector('[data-testid="selected-point-hud"]')?.textContent || '',
-                pinSelected: document.querySelector('[data-testid="anchor-pin-pmt_1"]')?.classList.contains('selected') || false,
-                rowSelected: document.querySelector('[data-testid="data-row-pmt_1"]')?.classList.contains('selected-row') || false,
-                formulaOverflowPx: box ? Math.max(0, box.scrollWidth - box.clientWidth) : -1,
+                isDesktop: Boolean(window.pywebview && window.pywebview.api),
+                cleanOnboarding: Boolean(document.querySelector('[data-testid="clean-onboarding"]')),
+                theme: document.documentElement.getAttribute('data-theme'),
+                bodyBg: getComputedStyle(document.body).backgroundColor,
+                railBg: getComputedStyle(document.querySelector('[data-testid="main-nav-rail"]')).backgroundColor,
+                glassRules,
+                noTopbarModelDup: !Boolean(document.querySelector('[data-testid="topbar-model-trigger"]')),
             };
         })()""")
-        record("D03_n1_p1_synced", bool("pmt_1" in n1_sync["hud"] and n1_sync["pinSelected"] and n1_sync["rowSelected"]), n1_sync)
-        snap("03_desktop_n1_p1_synced")
-
-        # 4. Switch to B0 -> cleared + LaTeX toggle + wrong denominator 2500 intercept
-        js("document.querySelector('[data-testid=\"nav-artifact-B0\"]')?.click()")
-        time.sleep(0.35)
-        b0_cleared = not bool(js("document.querySelector('[data-testid=\"selected-point-hud\"]')"))
-        js("Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('LaTeX') && !b.textContent?.includes('复制'))?.click()")
-        time.sleep(0.2)
-        latex_src = js("document.querySelector('[data-testid=\"formula-latex\"]')?.textContent || ''")
-        js("Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('复算 / 失效测试'))?.click()")
-        time.sleep(0.2)
-        js("Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('错分母 2500 拦截'))?.click()")
-        time.sleep(0.55)
-        b0_body = js("document.body.innerText")
         record(
-            "D04_b0_cleared_latex_denom_guard",
-            bool(b0_cleared and "\\mu_{\\mathrm{corr}}" in latex_src and "报告分母 2500 与证据 2000 不符" in b0_body),
-            {"cleared": b0_cleared, "latex": latex_src},
-        )
-        snap("04_desktop_b0_recompute_guard")
-
-        # 5. Missing historical snapshot guard (rev_b0_v0_missing)
-        js("""(() => {
-            const sel = document.querySelector('select[aria-label="切换图件版本"]');
-            if (!sel) return;
-            const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-            setter.call(sel, 'rev_b0_v0_missing');
-            sel.dispatchEvent(new Event('change', { bubbles: true }));
-        })()""")
-        time.sleep(0.35)
-        miss = js("""(() => ({
-            notice: document.querySelector('[data-testid="missing-snapshot-notice"]')?.textContent || '',
-            imgCount: document.querySelectorAll('.figure-img').length,
-        }))()""")
-        record("D05_missing_snapshot_guard", bool("旧版不可用" in miss["notice"] and miss["imgCount"] == 0), miss)
-        snap("05_desktop_b0_missing_snapshot")
-
-        # 6. N2 plain guide + worklog expand/collapse separation
-        js("document.querySelector('[data-testid=\"nav-artifact-N2\"]')?.click()")
-        time.sleep(0.3)
-        js("document.querySelector('[data-testid=\"plain-guide-toggle\"]')?.click()")
-        js("document.querySelector('[data-testid=\"worklog-toggle-btn\"]')?.click()")
-        time.sleep(0.3)
-        wl = js("""(() => ({
-            plainOpen: Boolean(document.querySelector('[data-testid="plain-guide-box"]')),
-            worklogOpen: Boolean(document.querySelector('[data-testid="worklog-panel"]')),
-            claimIntact: (document.querySelector('[data-testid="claim-statement"]')?.textContent || '').includes('P₁'),
-        }))()""")
-        record("D06_worklog_and_plain_guide", bool(wl["plainOpen"] and wl["worklogOpen"] and wl["claimIntact"]), wl)
-        snap("06_desktop_n2_worklog_open")
-        js("document.querySelector('[data-testid=\"worklog-toggle-btn\"]')?.click()")
-        time.sleep(0.2)
-
-        # 7. Submit revision on N2 -> v2 impact banner + old findings segregated
-        js("document.querySelector('[data-testid^=\"submit-revision-for-\"]')?.click()")
-        time.sleep(0.7)
-        rev_res = js("""(() => ({
-            banner: document.querySelector('[data-testid="revision-impact-banner"]')?.textContent || '',
-            hasOldSection: document.body.innerText.includes('关联旧版意见'),
-        }))()""")
-        record("D07_n2_revision_isolation", bool("v2" in rev_res["banner"] and rev_res["hasOldSection"]), rev_res)
-
-        # 8. Topbar Model & Reasoning Effort Popover + Chat inline controls + History + Settings
-        js("document.querySelector('[data-testid=\"topbar-model-trigger\"]')?.click()")
-        time.sleep(0.25)
-        js("document.querySelector('[data-testid=\"popover-model-gpt-6.3-astra\"]')?.click()")
-        time.sleep(0.35)
-        js("document.querySelector('[data-testid=\"popover-effort-xhigh\"]')?.click()")
-        time.sleep(0.35)
-        pop_ok = js("""(() => ({
-            triggerText: document.querySelector('[data-testid="topbar-model-trigger"]')?.textContent || '',
-            popoverVisible: Boolean(document.querySelector('[data-testid="topbar-model-popover"]')),
-        }))()""")
-        record(
-            "D08_topbar_model_and_effort_switch",
-            bool(pop_ok["popoverVisible"] and "gpt-6.3-astra" in pop_ok["triggerText"] and "极高" in pop_ok["triggerText"]),
-            pop_ok,
-        )
-        snap("07_desktop_model_effort_popover")
-        js("document.querySelector('[data-testid=\"topbar-model-trigger\"]')?.click()")
-        time.sleep(0.2)
-
-        js("document.querySelector('[data-testid=\"tab-chat\"]')?.click()")
-        time.sleep(0.3)
-        chat_ok = js("""(() => {
-            const t = document.body.innerText;
-            const hasModelSel = Boolean(document.querySelector('[data-testid="chat-model-select"]'));
-            const hasEffortSeg = Boolean(document.querySelector('[data-testid="chat-effort-segment"]'));
-            return t.includes('Codex') && t.includes('Neon') && t.includes('DeepSeek') && t.includes('Kimi') && hasModelSel && hasEffortSeg;
-        })()""")
-        record("D08a_chat_four_agents_and_effort_controls", bool(chat_ok), {"chat_ok": chat_ok})
-        snap("08_desktop_chat_model_effort")
-
-        js("document.querySelector('[data-testid=\"tab-history\"]')?.click()")
-        time.sleep(0.3)
-        js("Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('只读导入 AGENT_SYNC.md'))?.click()")
-        time.sleep(0.45)
-        js("Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('导出 Markdown'))?.click()")
-        time.sleep(0.45)
-        hist_txt = js("document.body.innerText")
-        record(
-            "D08b_history_tracks_import_export",
-            bool("图件通过" in hist_txt and "数值通过" in hist_txt and "PPT 已换图" in hist_txt and "[已核验]" in hist_txt),
-            "verified 3 tracks + import + export",
-        )
-        snap("07_desktop_history_export")
-
-        js("document.querySelector('[data-testid=\"tab-settings\"]')?.click()")
-        time.sleep(0.3)
-        js("""(() => {
-            const card = document.querySelector('[data-testid="agent-card-kimi"]');
-            Array.from(card?.querySelectorAll('button') || []).find(b => b.textContent?.includes('正常回放'))?.click();
-        })()""")
-        time.sleep(0.55)
-        set_check = js("""(() => ({
-            allCards: ['codex', 'antigravity', 'deepseek', 'kimi', 'replay'].every(id => Boolean(document.querySelector('[data-testid="agent-card-' + id + '"]'))),
-            kimiReplayed: document.body.innerText.includes('模拟回放结果（场景：normal'),
-        }))()""")
-        record("D08c_settings_four_agents_kimi_replay", bool(set_check["allCards"] and set_check["kimiReplayed"]), set_check)
-        snap("08_desktop_settings_agents")
-
-        # 9. Dark theme + N1 + P1 reload persistence
-        js("document.querySelector('[data-testid=\"tab-results\"]')?.click()")
-        time.sleep(0.25)
-        js("document.querySelector('[data-testid=\"nav-artifact-N1\"]')?.click()")
-        time.sleep(0.3)
-        js("document.querySelector('[data-testid=\"anchor-pin-pmt_1\"]')?.click()")
-        time.sleep(0.25)
-        js("document.querySelector('button[title=\"切换深色主题\"]')?.click()")
-        time.sleep(0.4)
-
-        # Verify dark CSS variables actually took effect before reload!
-        dark_bg = js("getComputedStyle(document.body).backgroundColor")
-        # Reload inside WebView2
-        js("window.location.reload()")
-        time.sleep(0.8)
-        for _ in range(40):
-            if js("Boolean(document.querySelector('[data-testid=\"selected-point-hud\"]'))"):
-                break
-            time.sleep(0.15)
-        after_reload = js("""(() => ({
-            themeAttr: document.documentElement.getAttribute('data-theme'),
-            bodyBg: getComputedStyle(document.body).backgroundColor,
-            hud: document.querySelector('[data-testid="selected-point-hud"]')?.textContent || '',
-            n1Active: document.querySelector('[data-testid="nav-artifact-N1"]')?.classList.contains('active') || false,
-        }))()""")
-        record(
-            "D09_dark_theme_and_reload_persistence",
+            "R2_01_clean_cold_start_and_solid_dark_tokens",
             bool(
-                after_reload["themeAttr"] == "dark"
-                and after_reload["bodyBg"] != "rgb(255, 255, 255)"
-                and "pmt_1" in after_reload["hud"]
-                and after_reload["n1Active"]
+                cold
+                and cold["isDesktop"]
+                and cold["cleanOnboarding"]
+                and cold["theme"] == "dark"
+                and cold["bodyBg"] == "rgb(20, 20, 20)"
+                and cold["railBg"] == "rgb(16, 16, 16)"
+                and cold["glassRules"] == 0
+                and cold["noTopbarModelDup"]
             ),
-            {"beforeReloadBg": dark_bg, **after_reload},
+            cold,
         )
-        snap("09_desktop_dark_n1_restored")
+        snap("01_clean_cold_start_dark")
+
+        # 2. Switch to Isolated Demo Workspace -> Capture Overview (Dark)
+        js("document.querySelector('[data-testid=\"onboarding-enter-demo-btn\"]')?.click()")
+        time.sleep(0.8)
+        js("document.querySelector('[data-testid=\"nav-overview\"]')?.click()")
+        time.sleep(0.45)
+        ov = js("""(() => ({
+            hasOverview: Boolean(document.querySelector('[data-testid="overview-view"]')),
+            kpiCount: document.querySelectorAll('.summary-kpi-card').length,
+            hasPending: Boolean(document.querySelector('[data-testid="overview-pending-section"]')),
+            bodyText: document.body.innerText.slice(0, 220),
+        }))()""")
+        record(
+            "R2_02_demo_overview_dark",
+            bool(ov and ov["hasOverview"] and ov["kpiCount"] == 2 and ov["hasPending"]),
+            ov,
+        )
+        snap("02_overview_dark")
+
+        # 3. Main Conversation T29 End-to-End (Goal -> Auto-Fix 2500->2000 -> Unified Delivery, 0 subsession, 0 relay)
+        js("document.querySelector('[data-testid=\"rail-project-proj-demo-01\"]')?.click()")
+        time.sleep(0.45)
+        js("document.querySelector('[data-testid=\"task-tab-dispatch\"]')?.click()")
+        time.sleep(0.4)
+        js("document.querySelector('[data-testid=\"quick-goal-t29\"]')?.click()")
+        time.sleep(0.8)
+        t29 = js("""(() => {
+            const text = document.body.innerText;
+            const hasDelivery = Boolean(document.querySelector('[data-testid^="delivery-card-"]'));
+            const hasComposerModel = Boolean(document.querySelector('[data-testid="composer-model-trigger"]'));
+            const hasKatex = document.querySelectorAll('.katex').length > 0;
+            return {
+                hasDelivery,
+                hasComposerModel,
+                hasKatex,
+                hasZeroCounts: text.includes('手动开启子会话 0 次') && text.includes('手动转述 0 次'),
+                hasAutoFix: text.includes('2500') && text.includes('2000'),
+            };
+        })()""")
+        record(
+            "R2_03_t29_main_dispatch_dark",
+            bool(t29 and t29["hasDelivery"] and t29["hasComposerModel"] and t29["hasZeroCounts"] and t29["hasAutoFix"]),
+            t29,
+        )
+        snap("03_main_dispatch_dark")
+
+        # 4. Open Unified Inbox -> Capture Approval Detail (Dark) & approve allow_once
+        js("document.querySelector('[data-testid=\"nav-inbox\"]')?.click()")
+        time.sleep(0.5)
+        inb = js("""(() => ({
+            hasInbox: Boolean(document.querySelector('[data-testid="inbox-view"]')),
+            hasDetail: Boolean(document.querySelector('[data-testid="inbox-detail-pane"]')),
+            hasBoundaryNotice: document.body.innerText.includes('执行授权边界'),
+        }))()""")
+        record(
+            "R2_04_inbox_approval_detail_dark",
+            bool(inb and inb["hasInbox"] and inb["hasDetail"] and inb["hasBoundaryNotice"]),
+            inb,
+        )
+        snap("04_inbox_approval_dark")
+
+        # 5. Open Figure Review Results (Dark) -> verify white-paper plot + P1 cross-figure linkage
+        js("document.querySelector('[data-testid=\"rail-project-proj-demo-01\"]')?.click()")
+        time.sleep(0.4)
+        js("document.querySelector('[data-testid=\"task-tab-results\"]')?.click()")
+        time.sleep(0.55)
+        js("document.querySelector('[data-testid=\"anchor-pin-pmt_1\"]')?.click()")
+        time.sleep(0.35)
+        res_dark = js("""(() => {
+            const frame = document.querySelector('.figure-content-frame');
+            const img = document.querySelector('.figure-img');
+            return {
+                hasResults: Boolean(document.querySelector('[data-testid="results-workspace"]')),
+                frameBg: frame ? getComputedStyle(frame).backgroundColor : '',
+                imgLoaded: Boolean(img && img.complete && img.naturalWidth > 0),
+                hasKatex: document.querySelectorAll('.katex').length > 0,
+                p1Selected: document.querySelector('[data-testid="data-row-pmt_1"]')?.classList.contains('selected-row') || false,
+            };
+        })()""")
+        record(
+            "R2_05_results_figure_review_dark",
+            bool(
+                res_dark
+                and res_dark["hasResults"]
+                and res_dark["frameBg"] == "rgb(255, 255, 255)"
+                and res_dark["imgLoaded"]
+                and res_dark["hasKatex"]
+                and res_dark["p1Selected"]
+            ),
+            res_dark,
+        )
+        snap("05_results_figure_dark")
+
+        # 6. Research Records & Dependency Impact Graph (T25)
+        js("document.querySelector('[data-testid=\"nav-records\"]')?.click()")
+        time.sleep(0.5)
+        rec_chk = js("""(() => ({
+            hasRecords: Boolean(document.querySelector('[data-testid="records-view"]')),
+            hasImpact: Boolean(document.querySelector('[data-testid="record-impact-card"]')),
+            textOk: document.body.innerText.includes('依赖影响链'),
+        }))()""")
+        record("R2_06_records_impact_dark", bool(rec_chk and rec_chk["hasRecords"] and rec_chk["hasImpact"]), rec_chk)
+        snap("06_records_impact_dark")
+
+        # 7. Light Mode Verification across the 4 key pages (Overview, Main Dispatch, Inbox, Results)
+        js("document.querySelector('[data-testid=\"theme-toggle-btn\"]')?.click()")
+        time.sleep(0.45)
+        light_tok = js("""(() => ({
+            theme: document.documentElement.getAttribute('data-theme'),
+            bodyBg: getComputedStyle(document.body).backgroundColor,
+            railBg: getComputedStyle(document.querySelector('[data-testid="main-nav-rail"]')).backgroundColor,
+        }))()""")
+        record(
+            "R2_07_light_theme_tokens",
+            bool(
+                light_tok
+                and light_tok["theme"] == "light"
+                and light_tok["bodyBg"] == "rgb(255, 255, 255)"
+                and light_tok["railBg"] == "rgb(244, 244, 243)"
+            ),
+            light_tok,
+        )
+
+        js("document.querySelector('[data-testid=\"nav-overview\"]')?.click()")
+        time.sleep(0.4)
+        snap("07_overview_light")
+
+        js("document.querySelector('[data-testid=\"rail-project-proj-demo-01\"]')?.click()")
+        time.sleep(0.35)
+        js("document.querySelector('[data-testid=\"task-tab-dispatch\"]')?.click()")
+        time.sleep(0.4)
+        snap("08_main_dispatch_light")
+
+        js("document.querySelector('[data-testid=\"nav-inbox\"]')?.click()")
+        time.sleep(0.4)
+        snap("09_inbox_approval_light")
+
+        js("document.querySelector('[data-testid=\"rail-project-proj-demo-01\"]')?.click()")
+        time.sleep(0.35)
+        js("document.querySelector('[data-testid=\"task-tab-results\"]')?.click()")
+        time.sleep(0.45)
+        snap("10_results_figure_light")
+
+        # 8. Narrow Window (960x700) Verification — sidebar collapses cleanly without overlap
+        window.resize(960, 700)
+        time.sleep(0.55)
+        js("document.querySelector('[data-testid=\"theme-toggle-btn\"]')?.click()")  # back to dark
+        time.sleep(0.4)
+        narrow = js("""(() => ({
+            width: window.innerWidth,
+            railHidden: !Boolean(document.querySelector('[data-testid="main-nav-rail"]')),
+            noHorizOverflow: document.documentElement.scrollWidth <= window.innerWidth + 2,
+        }))()""")
+        record(
+            "R2_08_narrow_window_layout",
+            bool(narrow and narrow["railHidden"] and narrow["noHorizOverflow"]),
+            narrow,
+        )
+        snap("11_narrow_960_dark")
 
         errs = js("window.__smokeErrors || []")
         if errs:
@@ -560,13 +782,14 @@ def run_desktop_smoke(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="MIRA — Multi-agent Inspection for Research Artifacts (Desktop)")
-    parser.add_argument("--smoke-test", action="store_true", help="Run automated desktop window verification and exit")
-    parser.add_argument("--capture-dir", type=str, default=None, help="Directory to save native desktop screenshots")
-    parser.add_argument("--runtime-dir", type=str, default=None, help="Override runtime directory")
+    parser = argparse.ArgumentParser(description="MIRA — Multi-agent Inspection for Research Artifacts")
+    parser.add_argument("--smoke-test", action="store_true", help="Run automated desktop verification and exit")
+    parser.add_argument("--capture-dir", type=str, default=None, help="Directory to save desktop screenshots")
+    parser.add_argument("--runtime-dir", type=str, default=None, help="Override user data directory")
+    parser.add_argument("--demo", action="store_true", help="Start directly in isolated offline demo workspace")
+    parser.add_argument("--allow-multiple", action="store_true", help="Bypass single-instance lock (for tests)")
     args = parser.parse_args()
 
-    # Configure per-launch session token & runtime dir BEFORE importing app.config
     session_token = secrets.token_urlsafe(24)
     os.environ["WORKBENCH_SESSION_TOKEN"] = session_token
     if args.runtime_dir:
@@ -575,15 +798,62 @@ def main() -> int:
     from app.config import FRONTEND_DIST_DIR, RuntimePaths
     from app.main import create_app
 
+    base_paths = RuntimePaths()
+    base_paths.ensure_dirs()
+    logs_dir = base_paths.logs_dir
+
     if not (FRONTEND_DIST_DIR / "index.html").exists():
-        print("错误：未找到已构建的前端资源 frontend/dist/index.html，请先运行 npm run build。", file=sys.stderr)
+        show_diagnostic_error(
+            "MIRA 启动失败",
+            f"未找到前端静态资源：{FRONTEND_DIST_DIR / 'index.html'}\n请重新安装 MIRA 或先构建前端资源。",
+            logs_dir,
+        )
         return 1
 
-    paths = RuntimePaths()
-    paths.ensure_dirs()
-    fastapi_app = create_app(runtime_paths=paths, seed=True)
+    window_title = "MIRA · 多 Agent 科研协作工作台"
+    instance_guard = SingleInstanceGuard(base_paths.base_dir)
+    if not args.smoke_test and not args.allow_multiple:
+        if not instance_guard.try_acquire():
+            instance_guard.wake_existing_instance(window_title)
+            return 0
+
+    try:
+        fastapi_app = create_app(runtime_paths=base_paths, seed=bool(args.demo))
+    except Exception as exc:
+        instance_guard.release()
+        show_diagnostic_error("MIRA 数据初始化失败", f"无法打开本地工作区数据库：\n{exc}\n{traceback.format_exc(limit=3)}", logs_dir)
+        return 1
+
+    # Add internal loopback wake endpoint for single-instance focus restoration
+    wake_token = secrets.token_urlsafe(16)
+    window_holder: dict[str, webview.Window | None] = {"window": None}
+    tray_holder: dict[str, Any] = {"icon": None}
+    force_quit_flag = {"quit": False}
+
+    def restore_window() -> None:
+        win = window_holder.get("window")
+        if win is not None:
+            try:
+                win.show()
+                win.restore()
+            except Exception:
+                pass
+        bring_window_to_front(window_title)
+
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+
+    @fastapi_app.post("/__mira_wake")
+    async def mira_wake(request: Request):
+        body = await request.json()
+        if body.get("wake_token") != wake_token:
+            return JSONResponse(status_code=403, content={"ok": False})
+        threading.Thread(target=restore_window, daemon=True).start()
+        return {"ok": True}
 
     port = find_free_loopback_port()
+    instance_guard.write_wake_info(port, wake_token)
+
     uvi_config = uvicorn.Config(
         fastapi_app,
         host="127.0.0.1",
@@ -592,19 +862,26 @@ def main() -> int:
         access_log=False,
     )
     server = uvicorn.Server(uvi_config)
-    server_thread = threading.Thread(target=server.run, name="workbench-local-api", daemon=True)
+    server_thread = threading.Thread(target=server.run, name="mira-local-api", daemon=True)
     server_thread.start()
 
-    # Wait until local loopback API starts serving
     deadline = time.time() + 10.0
     while not server.started and time.time() < deadline:
         time.sleep(0.05)
 
-    window_title = "MIRA · 科研审图工作台"
-    geom_file = paths.base_dir / "desktop_window_state.json"
-    geom = load_window_geometry(geom_file)
+    if not server.started:
+        instance_guard.release()
+        show_diagnostic_error("MIRA 本地服务启动失败", f"本地回环端口 127.0.0.1:{port} 未能就绪。", logs_dir)
+        return 1
 
-    js_api = DesktopApi(fastapi_app.state, port, session_token, window_title)
+    geom_file = base_paths.window_state_path
+    geom = load_window_geometry(geom_file)
+    start_dark = read_persisted_theme_is_dark(fastapi_app.state.paths.db_path)
+
+    ico_path = BUNDLE_ROOT / "desktop" / "assets" / "MIRA.ico"
+    png_path = BUNDLE_ROOT / "desktop" / "assets" / "MIRA.png"
+
+    js_api = DesktopApi(fastapi_app, port, session_token, window_title, tray_holder)
     window = webview.create_window(
         title=window_title,
         url=f"http://127.0.0.1:{port}/",
@@ -613,31 +890,90 @@ def main() -> int:
         height=geom["height"],
         x=geom["x"],
         y=geom["y"],
-        min_size=(700, 540),
+        min_size=(760, 560),
         resizable=True,
-        background_color="#FFFFFF",
+        background_color="#141414" if start_dark else "#FFFFFF",
     )
+    window_holder["window"] = window
     js_api.attach_window(window)
 
-    def on_closing() -> None:
+    def explicit_quit() -> None:
+        force_quit_flag["quit"] = True
         save_window_geometry(window, geom_file)
+        try:
+            window.destroy()
+        except Exception:
+            pass
 
+    def on_shown() -> None:
+        apply_windows_titlebar_theme(window_title, start_dark)
+        apply_windows_app_icon(window_title, ico_path)
+
+    def on_closing() -> bool:
+        save_window_geometry(window, geom_file)
+        if args.smoke_test or force_quit_flag["quit"]:
+            return True
+        # Check lifecycle status: keep running in tray if tasks or approvals are active (T21)
+        try:
+            db = fastapi_app.state.db
+            with db.readonly() as conn:
+                act = conn.execute(
+                    "SELECT COUNT(*) AS c FROM dispatches WHERE status IN ('running', 'awaiting_decision')"
+                ).fetchone()["c"]
+                pend = conn.execute(
+                    "SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'"
+                ).fetchone()["c"]
+                ui_row = conn.execute("SELECT value_json FROM ui_state WHERE key = 'workspace_view'").fetchone()
+                cb = json.loads(ui_row["value_json"]).get("close_behavior", "tray_when_active") if ui_row else "tray_when_active"
+            if act > 0 or pend > 0 or cb == "always_tray":
+                window.hide()
+                tray = tray_holder.get("icon")
+                if tray is not None:
+                    try:
+                        tray.notify("后台任务或待审批事项将继续运行，右键托盘可完全退出。", "MIRA 已最小化到托盘")
+                    except Exception:
+                        pass
+                return False
+        except Exception:
+            pass
+        return True
+
+    window.events.shown += on_shown
     window.events.closing += on_closing
 
+    if not args.smoke_test:
+        start_system_tray(ico_path, png_path, restore_window, explicit_quit, tray_holder)
+
     smoke_holder: dict[str, Any] = {}
-    if args.smoke_test:
-        cap_dir = Path(args.capture_dir).resolve() if args.capture_dir else None
+    try:
+        if args.smoke_test:
+            cap_dir = Path(args.capture_dir).resolve() if args.capture_dir else None
 
-        def start_smoke() -> None:
-            run_desktop_smoke(window, window_title, cap_dir, smoke_holder)
+            def start_smoke() -> None:
+                apply_windows_titlebar_theme(window_title, start_dark)
+                apply_windows_app_icon(window_title, ico_path)
+                run_desktop_smoke(window, window_title, cap_dir, smoke_holder)
 
-        webview.start(start_smoke, gui="edgechromium", debug=False)
-    else:
-        webview.start(gui="edgechromium", debug=False)
-
-    # Clean shutdown of embedded loopback API server
-    server.should_exit = True
-    server_thread.join(timeout=2.5)
+            webview.start(start_smoke, gui="edgechromium", debug=False)
+        else:
+            webview.start(gui="edgechromium", debug=False)
+    except Exception as exc:
+        show_diagnostic_error(
+            "MIRA 桌面界面运行异常",
+            f"WebView2 桌面外壳未能启动（请确认系统已安装 Microsoft Edge WebView2 Runtime）：\n{exc}",
+            logs_dir,
+        )
+        return 1
+    finally:
+        tray = tray_holder.get("icon")
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        server.should_exit = True
+        server_thread.join(timeout=2.5)
+        instance_guard.release()
 
     if args.smoke_test:
         rep = smoke_holder.get("report", {})

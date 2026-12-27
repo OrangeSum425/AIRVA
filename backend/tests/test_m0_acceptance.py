@@ -21,7 +21,7 @@ def env(tmp_path: Path):
     app = create_app(runtime_paths=paths, seed=True)
     client = TestClient(app)
     headers = {"X-Workbench-Session": LOCAL_SESSION_TOKEN}
-    return app, client, headers, paths
+    return app, client, headers, app.state.paths
 
 
 # ----------------------------------------------------------------------

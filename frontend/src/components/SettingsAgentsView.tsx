@@ -1,41 +1,50 @@
 import { useState } from 'react';
 import {
-  CheckCircle2,
+  Bell,
   Cpu,
+  FolderInput,
+  Monitor,
   Play,
   Radar,
   Save,
   ShieldAlert,
-  XCircle,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { AgentProfile, EventData } from '../types/workbench';
-import { formatEffortLabel } from './ModelEffortBar';
+import { getDesktopBridge } from '../api/desktopBridge';
+import type {
+  AgentProfile,
+  EventData,
+  ThemePreference,
+} from '../types/workbench';
+import { CAP_STATUS_LABELS, formatEffortLabel } from './ModelEffortBar';
 
 interface SettingsAgentsViewProps {
-  taskId: string;
+  taskId: string | null;
   agents: AgentProfile[];
+  themePref: ThemePreference;
+  closeBehavior: 'tray_when_active' | 'always_tray';
+  notificationsEnabled: boolean;
+  dataDir: string;
+  onChangeTheme: (pref: ThemePreference) => void;
+  onChangeCloseBehavior: (b: 'tray_when_active' | 'always_tray') => void;
+  onChangeNotifications: (enabled: boolean) => void;
   onRefreshAgents: () => Promise<void>;
-  onRefreshTask: () => Promise<void>;
+  onRefreshAll: () => Promise<void>;
   onToast: (msg: string) => void;
 }
-
-const CAP_LABELS: Record<string, string> = {
-  vision: '图像输入',
-  file_refs: '文件引用',
-  session_resume: '会话恢复',
-  history_replay: '历史回放',
-  cancel: '中断取消',
-  permission_requests: '权限请求',
-  model_selection: '模型选择',
-  mcp: 'MCP 集成',
-};
 
 export function SettingsAgentsView({
   taskId,
   agents,
+  themePref,
+  closeBehavior,
+  notificationsEnabled,
+  dataDir,
+  onChangeTheme,
+  onChangeCloseBehavior,
+  onChangeNotifications,
   onRefreshAgents,
-  onRefreshTask,
+  onRefreshAll,
   onToast,
 }: SettingsAgentsViewProps) {
   const [drafts, setDrafts] = useState<
@@ -55,6 +64,8 @@ export function SettingsAgentsView({
   >({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [simLogs, setSimLogs] = useState<Record<string, { scenario: string; events: EventData[] }>>({});
+  const [legacyPath, setLegacyPath] = useState('');
+  const [migrationMsg, setMigrationMsg] = useState<string | null>(null);
 
   const getDraft = (ag: AgentProfile) => {
     return (
@@ -73,16 +84,7 @@ export function SettingsAgentsView({
 
   const patchDraft = (
     ag: AgentProfile,
-    patch: Partial<{
-      executable: string;
-      argsStr: string;
-      runtime_cwd: string;
-      model_id: string;
-      available_models_str: string;
-      reasoning_effort: string;
-      role_default: 'author' | 'reviewer' | 'extra_reviewer';
-      allow_external_send: boolean;
-    }>
+    patch: Partial<ReturnType<typeof getDraft>>
   ) => {
     const current = getDraft(ag);
     const merged = { ...current, ...patch };
@@ -119,7 +121,7 @@ export function SettingsAgentsView({
         },
       });
       await onRefreshAgents();
-      onToast(`${ag.display_name} 配置已保存（模型 ${finalModel} · 思考强度 ${formatEffortLabel(d.reasoning_effort)}）`);
+      onToast(`${ag.display_name} 配置已保存`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存配置失败');
     } finally {
@@ -132,7 +134,7 @@ export function SettingsAgentsView({
     try {
       const res = await api.probeAgent(ag.id);
       await onRefreshAgents();
-      onToast(`${ag.display_name} 探测完成：${res.agent.probe_status}`);
+      onToast(`${ag.display_name} 探测完成：${res.agent.probe_message}`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '探测失败');
     } finally {
@@ -147,7 +149,7 @@ export function SettingsAgentsView({
     setBusyId(`sim_${ag.id}_${scenario}`);
     try {
       const res = await api.simulateAgent(ag.id, {
-        task_id: taskId,
+        task_id: taskId || 'task-demo-01',
         scenario,
         artifact_id: 'N2',
         revision_id: 'rev_n2_v1',
@@ -156,10 +158,39 @@ export function SettingsAgentsView({
         ...prev,
         [ag.id]: { scenario, events: res.simulation.events },
       }));
-      await onRefreshTask();
-      onToast(`${ag.display_name} 模拟回放 (${scenario}) 完成（不记作实测在线）`);
+      onToast(`${ag.display_name} 模拟回放 (${scenario}) 完成（不计作实测在线）`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '回放测试失败');
+      onToast(err instanceof Error ? err.message : '回放失败');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handlePickLegacyDir = async () => {
+    const bridge = getDesktopBridge();
+    if (bridge) {
+      const picked = await bridge.pickDirectory('选择旧版 MIRA 的 runtime 目录');
+      if (picked.ok && picked.path) {
+        setLegacyPath(picked.path);
+      }
+    }
+  };
+
+  const handleMigrateLegacy = async () => {
+    if (!legacyPath.trim()) return;
+    setBusyId('migrate');
+    try {
+      const res = await api.migrateLegacyRuntime(legacyPath.trim());
+      setMigrationMsg(
+        res.status === 'already_migrated'
+          ? '该目录已导入过，本次自动跳过（幂等保护，未产生重复数据）。'
+          : `安全迁移完成：目标空间 ${res.target_mode}，已备份至 ${res.backup_dir || '本地备份目录'}。`
+      );
+      await onRefreshAll();
+      onToast('旧版数据安全迁移完成');
+    } catch (err) {
+      setMigrationMsg(err instanceof Error ? err.message : '迁移失败，原目录未被改动');
+      onToast('旧版数据迁移失败，原数据已完整保留');
     } finally {
       setBusyId(null);
     }
@@ -177,28 +208,133 @@ export function SettingsAgentsView({
   return (
     <div className="page-container" data-testid="settings-agents-view">
       <div className="page-inner">
+        <div>
+          <h1 className="page-h1">设置</h1>
+          <div className="page-sub">外观与桌面行为、用户数据目录迁移，以及四种 Agent 接入与原生能力矩阵</div>
+        </div>
+
+        {/* Desktop Appearance & Lifecycle Preferences */}
         <div className="card">
-          <div className="section-title-row">
+          <strong style={{ fontSize: 15, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Monitor size={15} />
+            外观与 Windows 桌面行为
+          </strong>
+          <div className="grid-3">
             <div>
-              <strong style={{ fontSize: 15 }}>设置 → Agent 接入架构（Codex · Neon · DeepSeek · Kimi + Replay）</strong>
-              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-                四种 Agent 均保留独立注册定义、能力矩阵与角色配置（不将角色写死为厂商名）。未接入或隔离未验证的条目不可派发真实任务；模拟测试绝不记作实测在线。
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 6 }}>主题模式（纯色，无毛玻璃）</div>
+              <div className="topbar-tabs" style={{ width: '100%', justifyContent: 'space-between' }}>
+                {([
+                  ['dark', '深色'],
+                  ['light', '浅色'],
+                  ['system', '跟随系统'],
+                ] as const).map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    data-testid={`theme-opt-${val}`}
+                    className={`tab-btn ${themePref === val ? 'active' : ''}`}
+                    style={{ flex: 1, justifyContent: 'center' }}
+                    onClick={() => onChangeTheme(val)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
               </div>
             </div>
-            <span className="pill pill-sim">M0 离线回放模式</span>
+
+            <div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 6 }}>点击关闭窗口时</div>
+              <select
+                className="select-clean"
+                style={{ width: '100%' }}
+                value={closeBehavior}
+                onChange={(e) =>
+                  onChangeCloseBehavior(e.target.value as 'tray_when_active' | 'always_tray')
+                }
+              >
+                <option value="tray_when_active">有任务或待审批时最小化到托盘，空闲时直接退出</option>
+                <option value="always_tray">始终最小化到系统托盘（通过托盘菜单退出）</option>
+              </select>
+            </div>
+
+            <div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 6 }}>系统通知</div>
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '6px 10px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--bg-canvas)',
+                  border: '1px solid var(--border)',
+                  fontSize: 12.5,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={notificationsEnabled}
+                  onChange={(e) => onChangeNotifications(e.target.checked)}
+                />
+                <Bell size={13} />
+                <span>待审批与完成提醒（默认不显示正文和路径）</span>
+              </label>
+            </div>
           </div>
+
+          <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            当前本地数据目录（与程序安装目录完全分离，升级卸载不删数据）：{dataDir || '%LOCALAPPDATA%\\MIRA'}
+          </div>
+        </div>
+
+        {/* Safe Legacy Data Migration (T23) */}
+        <div className="card">
+          <strong style={{ fontSize: 14.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <FolderInput size={15} />
+            旧版数据安全导入（先校验并备份，不改动原目录）
+          </strong>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <input
+              className="input-clean mono"
+              style={{ flex: 1, minWidth: 260, fontSize: 12.5 }}
+              placeholder="输入旧版 runtime 目录路径…"
+              value={legacyPath}
+              onChange={(e) => setLegacyPath(e.target.value)}
+            />
+            {getDesktopBridge() && (
+              <button type="button" className="btn" onClick={() => void handlePickLegacyDir()}>
+                选择目录
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busyId === 'migrate' || !legacyPath.trim()}
+              onClick={() => void handleMigrateLegacy()}
+            >
+              备份并安全导入
+            </button>
+          </div>
+          {migrationMsg && (
+            <div style={{ fontSize: 12.5, color: 'var(--pass-fg)' }}>{migrationMsg}</div>
+          )}
+        </div>
+
+        {/* Four-Agent Architecture + Native Capabilities Matrix */}
+        <div style={{ fontWeight: 700, fontSize: 16, marginTop: 4 }}>
+          Agent 接入与原生能力矩阵（Codex · Neon · DeepSeek · Kimi + Replay）
         </div>
 
         {agents.map((ag) => {
           const d = getDraft(ag);
           const sim = simLogs[ag.id];
+          const nativeCaps = Object.entries(ag.native_capabilities || {});
           return (
             <div key={ag.id} className="card" data-testid={`agent-card-${ag.id}`}>
               <div className="section-title-row">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <Cpu size={16} />
                   <strong style={{ fontSize: 14.5 }}>{ag.display_name}</strong>
-                  <span className="pill mono">{ag.id}</span>
                   <span className="pill mono">{ag.transport}</span>
                   {renderStatusPill(ag)}
                 </div>
@@ -207,7 +343,7 @@ export function SettingsAgentsView({
                     type="button"
                     className="btn btn-sm"
                     disabled={busyId !== null}
-                    onClick={() => handleProbe(ag)}
+                    onClick={() => void handleProbe(ag)}
                   >
                     <Radar size={12} />
                     受控本地探测
@@ -217,7 +353,7 @@ export function SettingsAgentsView({
                       type="button"
                       className="btn btn-sm btn-primary"
                       disabled={busyId !== null}
-                      onClick={() => handleSave(ag)}
+                      onClick={() => void handleSave(ag)}
                     >
                       <Save size={12} />
                       保存配置
@@ -226,96 +362,59 @@ export function SettingsAgentsView({
                 </div>
               </div>
 
-              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{ag.notes}</div>
+              <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{ag.notes}</div>
 
-              {/* Status & Missing Requirements */}
               <div
                 style={{
-                  padding: '8px 11px',
-                  borderRadius: 7,
-                  background: 'var(--bg-elevated)',
+                  padding: '9px 12px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--bg-canvas)',
                   border: '1px solid var(--border)',
-                  fontSize: 12,
+                  fontSize: 12.5,
                   display: 'flex',
                   flexDirection: 'column',
                   gap: 4,
                 }}
               >
                 <div>
-                  <strong>检测说明：</strong>
+                  <strong>检测结论：</strong>
                   {ag.probe_message}
-                  {ag.probe_version && (
-                    <span className="mono" style={{ marginLeft: 8, color: 'var(--text-muted)' }}>
-                      ({ag.probe_version})
-                    </span>
-                  )}
-                </div>
-                <div style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
-                  配置来源：<span className="mono">{ag.config_source}</span> · 真实派单：
-                  <strong>{ag.can_dispatch_real_task ? '允许' : '禁止（M0 仅模拟）'}</strong>
                 </div>
                 {ag.missing_requirements.length > 0 && (
                   <div style={{ color: 'var(--warn-fg)', display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                     <ShieldAlert size={13} />
-                    <span>缺失条件：{ag.missing_requirements.join('；')}</span>
+                    <span>当前缺失条件：{ag.missing_requirements.join('；')}</span>
                   </div>
                 )}
               </div>
 
-              {/* Editable Runtime & Role Config */}
+              {/* Native Capabilities Matrix (Section 6.3) */}
+              {nativeCaps.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {nativeCaps.map(([k, entry]) => {
+                    const meta = CAP_STATUS_LABELS[entry.status] || { label: entry.status, cls: 'pill' };
+                    return (
+                      <span key={k} className={`pill ${meta.cls}`} title={entry.note || ''}>
+                        {entry.label || k}：{meta.label}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
               {!ag.is_simulated && (
-                <>
                 <div className="grid-3">
                   <div>
-                    <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>可执行程序</label>
+                    <label style={{ fontSize: 12, color: 'var(--text-muted)' }}>可执行程序</label>
                     <input
                       className="input-clean mono"
                       style={{ marginTop: 3, fontSize: 12 }}
                       value={d.executable}
-                      placeholder={ag.id === 'deepseek' ? '例如：pnpm（不假定全局安装）' : ag.id}
                       onChange={(e) => patchDraft(ag, { executable: e.target.value })}
                     />
                   </div>
                   <div>
-                    <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>启动参数（空格分隔）</label>
-                    <input
-                      className="input-clean mono"
-                      style={{ marginTop: 3, fontSize: 12 }}
-                      value={d.argsStr}
-                      onChange={(e) => patchDraft(ag, { argsStr: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      运行程序目录 runtime_cwd（可独立于任务目录）
-                    </label>
-                    <input
-                      className="input-clean mono"
-                      style={{ marginTop: 3, fontSize: 12 }}
-                      value={d.runtime_cwd}
-                      placeholder="留空则使用受控工作区"
-                      onChange={(e) => patchDraft(ag, { runtime_cwd: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>分配角色（可自由切换）</label>
-                    <select
-                      className="select-clean"
-                      style={{ marginTop: 3, width: '100%' }}
-                      value={d.role_default}
-                      onChange={(e) =>
-                        patchDraft(ag, {
-                          role_default: e.target.value as 'author' | 'reviewer' | 'extra_reviewer',
-                        })
-                      }
-                    >
-                      <option value="author">作者 (author)</option>
-                      <option value="reviewer">审核 (reviewer)</option>
-                      <option value="extra_reviewer">额外审核 (extra_reviewer)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>所选模型（禁止静默回退）</label>
+                    <label style={{ fontSize: 12, color: 'var(--text-muted)' }}>默认模型</label>
                     <select
                       className="select-clean mono"
                       style={{ marginTop: 3, width: '100%' }}
@@ -330,9 +429,7 @@ export function SettingsAgentsView({
                     </select>
                   </div>
                   <div>
-                    <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      思考强度（按所选模型支持档位）
-                    </label>
+                    <label style={{ fontSize: 12, color: 'var(--text-muted)' }}>思考强度</label>
                     <select
                       className="select-clean"
                       style={{ marginTop: 3, width: '100%' }}
@@ -349,117 +446,47 @@ export function SettingsAgentsView({
                     </select>
                   </div>
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: -2 }}>
-                  <div>
-                    <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      本地候选模型列表（逗号分隔；M1/M2 实连探测后自动从账户拉取实际可用 ID）
-                    </label>
-                    <input
-                      className="input-clean mono"
-                      style={{ marginTop: 3, fontSize: 12 }}
-                      value={d.available_models_str}
-                      onChange={(e) => patchDraft(ag, { available_models_str: e.target.value })}
-                    />
-                  </div>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={d.allow_external_send}
-                      onChange={(e) => patchDraft(ag, { allow_external_send: e.target.checked })}
-                    />
-                    允许向外部模型发送授权材料（默认关闭）
-                  </label>
-                </div>
-                </>
               )}
 
-              {/* 3-Layer Capability Matrix (Protocol / Selected Model / Verified Isolation) */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-muted)' }}>
-                  能力矩阵（协议支持 · 模型可用性 · 本机隔离实测分开标识）
-                </div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {Object.entries(ag.capabilities.protocol_support).map(([k, v]) => (
-                    <span key={k} className={`pill ${v ? 'pill-pass' : ''}`} style={{ fontSize: 11 }}>
-                      {v ? <CheckCircle2 size={11} /> : <XCircle size={11} />}
-                      {CAP_LABELS[k] || k}
-                    </span>
-                  ))}
-                  <span
-                    className={`pill ${
-                      ag.capabilities.model_available.selected_model_vision ? 'pill-accent' : 'pill-warn'
-                    }`}
-                    style={{ fontSize: 11 }}
+              {/* Replay Contract Verification Controls */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>契约回放检验：</span>
+                {(['normal', 'permission_denied', 'no_vision', 'missing_auth'] as const).map((sc) => (
+                  <button
+                    key={sc}
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busyId !== null}
+                    onClick={() => void handleSimulate(ag, sc)}
                   >
-                    当前模型读图：
-                    {ag.capabilities.model_available.selected_model_vision ? '声明支持' : '不支持'}
-                  </span>
-                  <span
-                    className={`pill ${ag.capabilities.verified_local_isolation ? 'pill-pass' : 'pill-fail'}`}
-                    style={{ fontSize: 11 }}
-                  >
-                    本机隔离实测：{ag.capabilities.verified_local_isolation ? '已验证' : '未验证'}
-                  </span>
-                </div>
+                    <Play size={11} />
+                    {sc === 'normal'
+                      ? '正常'
+                      : sc === 'permission_denied'
+                      ? '权限受拒'
+                      : sc === 'no_vision'
+                      ? '无读图'
+                      : '缺登录'}
+                  </button>
+                ))}
               </div>
 
-              {/* T09 Contract Replay Test Triggers */}
-              {!ag.is_simulated && (
+              {sim && (
                 <div
                   style={{
-                    borderTop: '1px solid var(--border)',
-                    paddingTop: 10,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
+                    padding: '8px 10px',
+                    borderRadius: 7,
+                    background: 'var(--bg-canvas)',
+                    border: '1px solid var(--border)',
+                    fontSize: 12,
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 12, fontWeight: 600 }}>离线契约回放测试（T09 · 仅模拟）：</span>
-                    {(
-                      [
-                        ['normal', '正常回放'],
-                        ['permission_denied', '权限受拒'],
-                        ['no_vision', '无读图能力'],
-                        ['missing_auth', '缺少登录'],
-                      ] as const
-                    ).map(([sc, lbl]) => (
-                      <button
-                        key={sc}
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={busyId !== null}
-                        onClick={() => handleSimulate(ag, sc)}
-                      >
-                        <Play size={11} />
-                        {lbl}
-                      </button>
-                    ))}
-                  </div>
-
-                  {sim && (
-                    <div
-                      style={{
-                        padding: 9,
-                        borderRadius: 7,
-                        background: 'var(--bg-elevated)',
-                        border: '1px solid var(--sim-border)',
-                        fontSize: 11.5,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 4,
-                      }}
-                    >
-                      <div style={{ fontWeight: 600, color: 'var(--sim-fg)' }}>
-                        模拟回放结果（场景：{sim.scenario} · 不记作真实在线探测）
-                      </div>
-                      {sim.events.map((ev) => (
-                        <div key={ev.event_id} className="mono" style={{ fontSize: 11 }}>
-                          [{ev.event_type}] {String(ev.payload.message || ev.payload.text || ev.payload.detail || ev.payload.summary || ev.payload.title || ev.payload.status)}
-                        </div>
-                      ))}
+                  <strong>模拟回放结果（{sim.scenario}，不计作实测在线）：</strong>
+                  {sim.events.map((e) => (
+                    <div key={e.event_id} className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                      [{e.event_type}] {String(e.payload.text || e.payload.message || e.payload.summary || JSON.stringify(e.payload))}
                     </div>
-                  )}
+                  ))}
                 </div>
               )}
             </div>
