@@ -24,6 +24,7 @@ import type {
   ProjectTaskItem,
   WorkspaceMode,
 } from '../types/workbench';
+import { DispatchFlowTree } from './DispatchFlowTree';
 import { MathFormula } from './MathFormula';
 import { CurrentAgentCapabilitiesMenu, ModelEffortPopover } from './ModelEffortBar';
 
@@ -40,17 +41,6 @@ interface MainDispatchViewProps {
   onOpenInboxItem: (approvalId: string) => void;
   onToast: (msg: string) => void;
 }
-
-const STEP_STATUS_MAP: Record<string, { label: string; cls: string }> = {
-  completed: { label: '已完成', cls: 'pill-pass' },
-  running: { label: '执行中', cls: 'pill-accent' },
-  awaiting_decision: { label: '待你确认', cls: 'pill-warn' },
-  rejected_revision: { label: '发现问题·已退回修订', cls: 'pill-warn' },
-  blocked_unavailable: { label: '指定 Agent 不可用', cls: 'pill-fail' },
-  failed: { label: '失败', cls: 'pill-fail' },
-  cancelled: { label: '已取消', cls: 'pill' },
-  pending: { label: '排队中', cls: 'pill' },
-};
 
 const DISPATCH_STATUS_MAP: Record<string, { label: string; cls: string }> = {
   completed: { label: '已完成汇总', cls: 'pill-pass' },
@@ -353,44 +343,8 @@ export function MainDispatchView({
                     </button>
                   </div>
 
-                  {/* Collapsible Step DAG Details (Collapsed by default!) */}
-                  {stepsOpen && (
-                    <div className="steps-drawer" data-testid={`steps-drawer-${d.id}`}>
-                      {steps.map((step, idx) => {
-                        const sm = STEP_STATUS_MAP[step.status] || { label: step.status, cls: 'pill' };
-                        const outSummary =
-                          step.output && typeof step.output === 'object'
-                            ? String(
-                                step.output.summary ||
-                                  step.output.note ||
-                                  step.output.error ||
-                                  step.expected_deliverable ||
-                                  ''
-                              )
-                            : step.expected_deliverable || '';
-                        return (
-                          <div key={step.id} className="step-row">
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                                <strong style={{ fontSize: 13 }}>
-                                  {idx + 1}. {step.title}
-                                </strong>
-                                <span className="pill" style={{ fontSize: 11 }}>
-                                  {step.agent_profile_id || 'system'} · {step.bound_role}
-                                </span>
-                              </div>
-                              <span className={`pill ${sm.cls}`}>{sm.label}</span>
-                            </div>
-                            {outSummary && (
-                              <div style={{ color: 'var(--text-secondary)', fontSize: 12.5 }}>
-                                {outSummary}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                  {/* Collapsible Tree / Branch Flow Graph (Collapsed by default!) */}
+                  {stepsOpen && <DispatchFlowTree dispatchId={d.id} steps={steps} />}
 
                   {/* Inline Necessary Decision Cards (Shared 1:1 approval.id with Inbox — T30) */}
                   {pendingAprs.map((apr) => {

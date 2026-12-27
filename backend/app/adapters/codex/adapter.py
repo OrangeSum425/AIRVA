@@ -54,7 +54,7 @@ class CodexAppServerAdapter(AgentAdapter):
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
         # Unknown/unprobed custom models keep available_verified=False until M1 live handshake
         selected = (model_id or "gpt-6.3-astra").lower()
-        vision_capable = any(tok in selected for tok in ("astra", "gpt-6", "gpt-5", "vision"))
+        vision_capable = any(tok in selected for tok in ("astra", "sol", "gpt-6", "vision"))
         return CapabilityMatrix(
             protocol_support={
                 "vision": True,

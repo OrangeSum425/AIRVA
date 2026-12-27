@@ -649,6 +649,25 @@ def run_desktop_smoke(
         )
         snap("03_main_dispatch_dark")
 
+        # 3b. Expand dispatch tree -> verify hierarchical revision branch + convergence hint
+        js("document.querySelector('[data-testid^=\"toggle-steps-\"]')?.click()")
+        time.sleep(0.35)
+        js("document.querySelector('.dispatch-scroll')?.scrollTo(0, 0)")
+        time.sleep(0.25)
+        tree_chk = js("""(() => ({
+            hasTree: Boolean(document.querySelector('.flow-tree-container')),
+            hasRevisionBranch: Boolean(document.querySelector('.flow-branch-box')),
+            hasMergeHint: Boolean(document.querySelector('.flow-merge-hint')),
+        }))()""")
+        record(
+            "R2_03b_dispatch_flow_tree_branch",
+            bool(tree_chk and tree_chk["hasTree"] and tree_chk["hasRevisionBranch"] and tree_chk["hasMergeHint"]),
+            tree_chk,
+        )
+        snap("03b_main_dispatch_tree_dark")
+        js("document.querySelector('[data-testid^=\"toggle-steps-\"]')?.click()")
+        time.sleep(0.2)
+
         # 4. Open Unified Inbox -> Capture Approval Detail (Dark) & approve allow_once
         js("document.querySelector('[data-testid=\"nav-inbox\"]')?.click()")
         time.sleep(0.5)

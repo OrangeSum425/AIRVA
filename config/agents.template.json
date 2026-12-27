@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "note": "Local template defaults only (no credentials or personal paths). Actual available model IDs are read dynamically from each client during M1/M2 live probe, and users can add or edit custom model IDs locally.",
+  "schema_version": 2,
+  "note": "Local template defaults matching Dec 2026 official model IDs (no credentials or personal paths). Actual available model IDs are read dynamically from each client during M1/M2 live probe, and users can add or edit custom model IDs locally.",
   "agents": [
     {
       "id": "codex",
@@ -11,7 +11,7 @@
       "args": ["app-server"],
       "runtime_cwd": null,
       "model_id": "gpt-6.3-astra",
-      "available_models": ["gpt-6.3-astra", "gpt-5.4"],
+      "available_models": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
       "reasoning_effort": "high",
       "outbound_policy": {
         "allow_external_send": false,
@@ -27,8 +27,8 @@
       "executable": "agy",
       "args": ["acp"],
       "runtime_cwd": null,
-      "model_id": "gemini-neon",
-      "available_models": ["gemini-neon", "gemini-carbon", "gemini-helium"],
+      "model_id": "gemini-4-neon",
+      "available_models": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"],
       "reasoning_effort": "high",
       "outbound_policy": {
         "allow_external_send": false,
@@ -44,8 +44,8 @@
       "executable": "",
       "args": ["dsh", "--profile", "acp"],
       "runtime_cwd": "",
-      "model_id": "deepseek-pro-4",
-      "available_models": ["deepseek-pro-4", "deepseek-chat"],
+      "model_id": "deepseek-v4-pro",
+      "available_models": ["deepseek-v4-pro", "deepseek-flash"],
       "reasoning_effort": "high",
       "outbound_policy": {
         "allow_external_send": false,
@@ -61,9 +61,9 @@
       "executable": "kimi",
       "args": ["acp"],
       "runtime_cwd": null,
-      "model_id": "kimi-k3",
-      "available_models": ["kimi-k3", "kimi-k3-thinking", "kimi-k3-vision"],
-      "reasoning_effort": "medium",
+      "model_id": "k3.1-pro",
+      "available_models": ["k3.1-pro", "k3.2-flash", "kimi-for-coding", "k3"],
+      "reasoning_effort": "high",
       "outbound_policy": {
         "allow_external_send": false,
         "allowed_materials": ["synthetic_demo_only"],

@@ -31,15 +31,17 @@ class AntigravityACPAdapter(SharedACPAdapter):
         return issues
 
     def supported_efforts(self, model_id: str | None = None) -> list[str]:
-        if (model_id or "gemini-neon") == "gemini-carbon":
+        if (model_id or "gemini-4-neon").lower() in {"gemini-4-carbon", "gemini-carbon"}:
             return ["low", "medium", "high"]
         return ["low", "medium", "high", "xhigh"]
 
     def default_effort(self, model_id: str | None = None) -> str:
-        return "high" if (model_id or "gemini-neon") == "gemini-neon" else "medium"
+        sel = (model_id or "gemini-4-neon").lower()
+        return "high" if ("neon" in sel or "hydrogen" in sel) else "medium"
 
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
-        vision_models = {"gemini-neon", "gemini-carbon", "gemini-helium"}
+        sel = (model_id or "gemini-4-neon").lower()
+        vision_capable = any(tok in sel for tok in ("neon", "carbon", "hydrogen", "helium", "gemini-4"))
         return CapabilityMatrix(
             protocol_support={
                 "vision": True,
@@ -52,7 +54,7 @@ class AntigravityACPAdapter(SharedACPAdapter):
                 "mcp": True,
             },
             model_available={
-                "selected_model_vision": (model_id or "gemini-neon") in vision_models,
+                "selected_model_vision": vision_capable,
                 "available_verified": False,
             },
             verified_local_isolation=False,

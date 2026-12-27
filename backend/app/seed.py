@@ -19,10 +19,18 @@ from .services.recompute import recompute_dual_window_occupancy
 
 
 def ensure_agent_profiles(db: Database) -> None:
-    """Idempotently ensure the 4 real Agent Profiles + Replay Simulator exist in any workspace DB."""
+    """Idempotently ensure the 4 real Agent Profiles + Replay Simulator exist in any workspace DB.
+
+    Existing unmodified template rows (`config_source == 'config/agents.template.json'`) are
+    automatically synchronized to the latest official Dec 2026 model lineup without overwriting
+    any user customizations (`config_source == 'local_user_override'`).
+    """
     now = utc_now_iso()
     with db.transaction() as conn:
-        existing = {r["id"] for r in conn.execute("SELECT id FROM agent_profiles").fetchall()}
+        existing_rows = {
+            r["id"]: r["config_source"]
+            for r in conn.execute("SELECT id, config_source FROM agent_profiles").fetchall()
+        }
         profiles = [
             (
                 "codex",
@@ -34,7 +42,7 @@ def ensure_agent_profiles(db: Database) -> None:
                 None,
                 "config/agents.template.json",
                 "gpt-6.3-astra",
-                json.dumps(["gpt-6.3-astra", "gpt-5.4"]),
+                json.dumps(["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"]),
                 "high",
                 json.dumps(["low", "medium", "high", "xhigh"]),
                 json.dumps({"vision": True, "file_refs": True, "session_resume": True, "history_replay": True, "cancel": True, "permission_requests": True, "model_selection": True, "mcp": True}),
@@ -64,8 +72,8 @@ def ensure_agent_profiles(db: Database) -> None:
                 json.dumps(["acp"]),
                 None,
                 "config/agents.template.json",
-                "gemini-neon",
-                json.dumps(["gemini-neon", "gemini-carbon", "gemini-helium"]),
+                "gemini-4-neon",
+                json.dumps(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"]),
                 "high",
                 json.dumps(["low", "medium", "high", "xhigh"]),
                 json.dumps({"vision": True, "file_refs": True, "session_resume": True, "history_replay": False, "cancel": True, "permission_requests": True, "model_selection": True, "mcp": True}),
@@ -81,7 +89,7 @@ def ensure_agent_profiles(db: Database) -> None:
                 0,
                 "unprobed",
                 None,
-                "尚未执行受控本地探测；Neon 为首选模型系列，不可用时提示且禁止静默换模型。",
+                "尚未执行受控本地探测；Gemini 4 Neon 为首选模型，不可用时提示且禁止静默换模型。",
                 json.dumps({"allow_external_send": False, "allowed_materials": ["synthetic_demo_only"], "require_explicit_approval": True}),
                 0,
                 "共享 ACP 客户端（agy acp）；区分 ACP 会话与原桌面会话，无法直接恢复旧桌面对话时提供可复制交接摘要。",
@@ -95,27 +103,27 @@ def ensure_agent_profiles(db: Database) -> None:
                 json.dumps(["dsh", "--profile", "acp"]),
                 "",
                 "config/agents.template.json",
-                "deepseek-pro-4",
-                json.dumps(["deepseek-pro-4", "deepseek-chat"]),
+                "deepseek-v4-pro",
+                json.dumps(["deepseek-v4-pro", "deepseek-flash"]),
                 "high",
-                json.dumps(["low", "medium", "high", "xhigh"]),
-                json.dumps({"vision": False, "file_refs": True, "session_resume": True, "history_replay": False, "cancel": True, "permission_requests": True, "model_selection": True, "mcp": False}),
+                json.dumps(["low", "high", "max"]),
+                json.dumps({"vision": True, "file_refs": True, "session_resume": True, "history_replay": False, "cancel": True, "permission_requests": True, "model_selection": True, "mcp": True}),
                 json.dumps({"selected_model_vision": False, "available_verified": False}),
                 json.dumps({
                     "controlled_cwd": "pending_verify",
                     "mcp_tools": "pending_verify",
                     "native_cards": "native_only",
-                    "multi_dir_root": "policy_disabled",
+                    "multi_dir_root": "policy_blocked",
                     "sandbox_isolation": "pending_verify",
                     "resume_mode": "history_only",
                 }),
                 0,
                 "unconfigured",
                 None,
-                "未配置本地程序路径与源码运行目录（示例：pnpm dsh --profile acp）；未假定全局安装。",
+                "未配置本地程序路径与源码运行目录（示例：pnpm dsh --profile acp）；deepseek-v4-pro 专注纯文本推理，deepseek-flash（V4.1-Flash）原生支持读图。",
                 json.dumps({"allow_external_send": False, "allowed_materials": ["numeric_and_text_only"], "require_explicit_approval": True}),
                 0,
-                "共享 ACP 客户端；支持运行程序目录与任务授权目录分离，缺少读图能力时仅派发数值复算或文字核验任务。",
+                "共享 ACP 客户端；支持运行程序目录与任务授权目录分离；使用纯文本模型 deepseek-v4-pro 时仅派发数值复算或文字核验任务。",
             ),
             (
                 "kimi",
@@ -126,12 +134,12 @@ def ensure_agent_profiles(db: Database) -> None:
                 json.dumps(["acp"]),
                 None,
                 "config/agents.template.json",
-                "kimi-k3",
-                json.dumps(["kimi-k3", "kimi-k3-thinking", "kimi-k3-vision"]),
-                "medium",
-                json.dumps(["off", "low", "medium", "high"]),
+                "k3.1-pro",
+                json.dumps(["k3.1-pro", "k3.2-flash", "kimi-for-coding", "k3"]),
+                "high",
+                json.dumps(["low", "medium", "high", "xhigh"]),
                 json.dumps({"vision": True, "file_refs": True, "session_resume": True, "history_replay": True, "cancel": True, "permission_requests": True, "model_selection": True, "mcp": True}),
-                json.dumps({"selected_model_vision": False, "available_verified": False}),
+                json.dumps({"selected_model_vision": True, "available_verified": False}),
                 json.dumps({
                     "session_load_vs_resume": "pending_verify",
                     "vision_input": "pending_verify",
@@ -143,7 +151,7 @@ def ensure_agent_profiles(db: Database) -> None:
                 0,
                 "unprobed",
                 None,
-                "尚未执行受控本地探测；kimi-k3 读图能力待实连探测核验，可切换至声明视觉模型 kimi-k3-vision 或添加自定义模型 ID。",
+                "尚未执行受控本地探测；K3 / K3.1 Pro / K3.2 Flash 与 kimi-for-coding 均原生支持多模态输入，实连探测后读取账户实际模型列表。",
                 json.dumps({"allow_external_send": False, "allowed_materials": ["synthetic_demo_only"], "require_explicit_approval": True}),
                 0,
                 "共享 ACP 客户端（kimi acp）；区分加载历史与恢复会话，单轮结束后收到的后台更新按会话与运行 ID 隔离，不混入正式结论。",
@@ -174,7 +182,8 @@ def ensure_agent_profiles(db: Database) -> None:
             ),
         ]
         for p in profiles:
-            if p[0] not in existing:
+            aid = p[0]
+            if aid not in existing_rows:
                 conn.execute(
                     """
                     INSERT INTO agent_profiles (
@@ -186,6 +195,19 @@ def ensure_agent_profiles(db: Database) -> None:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (*p, now),
+                )
+            elif existing_rows[aid] == "config/agents.template.json":
+                # Keep untouched template rows aligned with latest official model defaults
+                conn.execute(
+                    """
+                    UPDATE agent_profiles
+                    SET model_id = ?, available_models_json = ?, reasoning_effort = ?,
+                        supported_efforts_json = ?, protocol_capabilities_json = ?,
+                        model_capabilities_json = ?, native_capabilities_json = ?,
+                        notes = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[21], now, aid),
                 )
 
 

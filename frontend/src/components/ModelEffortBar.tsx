@@ -9,6 +9,7 @@ export const EFFORT_LABELS: Record<string, string> = {
   medium: '中',
   high: '高',
   xhigh: '极高',
+  max: '最高',
 };
 
 export const CAP_STATUS_LABELS: Record<string, { label: string; cls: string }> = {

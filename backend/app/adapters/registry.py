@@ -51,11 +51,45 @@ class AgentRegistry:
         caps = adapter.capability_sample(cfg.model_id) if adapter else None
         proto_caps = json.loads(row["protocol_capabilities_json"])
         model_caps = json.loads(row["model_capabilities_json"])
-        native_caps = (
+        native_caps_raw = (
             json.loads(row["native_capabilities_json"])
             if "native_capabilities_json" in row.keys() and row["native_capabilities_json"]
             else {}
         )
+        cap_label_map = {
+            "skills_list": "项目技能列表",
+            "instruction_sources": "实际指令来源",
+            "tool_approval": "工具审批拦截",
+            "thread_resume": "原线程恢复",
+            "sandbox_isolation": "本机只读隔离",
+            "model_and_effort": "模型与思考强度",
+            "slash_commands": "斜杠命令",
+            "file_diff": "文件差异预览",
+            "desktop_chat_resume": "旧桌面会话续接",
+            "controlled_cwd": "受控运行目录分离",
+            "mcp_tools": "MCP 工具调用",
+            "native_cards": "原生交互卡片",
+            "multi_dir_root": "多目录根扩展",
+            "session_load_vs_resume": "历史加载与会话恢复区分",
+            "vision_input": "多模态读图输入",
+            "background_updates_isolation": "后台迟到更新隔离",
+            "project_cwd_match": "项目目录绑定核对",
+            "deterministic_replay": "离线确定性回放",
+            "resume_mode": "会话恢复模式",
+        }
+        status_alias = {"policy_disabled": "policy_blocked"}
+        native_caps_structured: dict[str, dict[str, str]] = {}
+        for k, v in native_caps_raw.items():
+            if k == "resume_mode":
+                continue
+            if isinstance(v, dict):
+                native_caps_structured[k] = v
+            else:
+                st = status_alias.get(str(v), str(v))
+                native_caps_structured[k] = {
+                    "status": st,
+                    "label": cap_label_map.get(k, k),
+                }
         if caps:
             # Ensure newly selected model vision flag stays accurate without faking verified status
             model_caps["selected_model_vision"] = caps.model_available["selected_model_vision"]
@@ -81,9 +115,10 @@ class AgentRegistry:
             "capabilities": {
                 "protocol_support": proto_caps,
                 "model_available": model_caps,
-                "native_capabilities": native_caps,
+                "native_capabilities": native_caps_raw,
                 "verified_local_isolation": bool(row["verified_isolation"]),
             },
+            "native_capabilities": native_caps_structured,
             "probe_status": row["probe_status"],
             "probe_version": row["probe_version"],
             "probe_message": row["probe_message"],

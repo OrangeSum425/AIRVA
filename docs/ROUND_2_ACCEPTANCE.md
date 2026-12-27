@@ -25,8 +25,9 @@
    - `subsession_opened_count`：**`0`**
    - `manual_relay_count`：**`0`**
    - T29 必要人工决定数：**`0`**（T30 支线决策场景下为 **`1`**，且主对话内联卡片与“待我处理”审批中心共享同一 `approval_id`，另一独立支线并行完成不受阻塞）
-4. **实窗证据（由脱离源码树的独立打包版 `MIRA.exe` 截取）**：
+4. **实窗证据（实测桌面端截取）**：
    - 深色主对话交付：[03_main_dispatch_dark.png](evidence/round2/03_main_dispatch_dark.png)
+   - 展开分工后的树状/修订分支脉络图：[03b_main_dispatch_tree_dark.png](evidence/round2/03b_main_dispatch_tree_dark.png)
    - 浅色主对话交付：[08_main_dispatch_light.png](evidence/round2/08_main_dispatch_light.png)
 
 ---
@@ -47,8 +48,8 @@
 
 | 交付物 | 本地产物路径 | 大小 | SHA-256 | 签名状态 |
 |---|---|---|---|---|
-| 独立可执行程序 | `release/MIRA/MIRA.exe`（含 `_internal/`） | 10,002,477 B | `f86842a18aa2593f6d65f586b316403a6006eda52d8908dac6a49053e383cdd6` | 未签名（开源未购证书） |
-| 单用户安装包 | `release/MIRA-Setup-0.2.0.exe` | 49,193,133 B | `b14f0b13ce5fe8769e962844c09eaf86fb3fcca1b52ca14183ee830bc87d745e` | 未签名（首次运行 SmartScreen 提示属预期） |
+| 独立可执行程序 | `release/MIRA/MIRA.exe`（含 `_internal/`） | 10,004,892 B | `f1e992da21d7775e42a6f0a9586985360b9ab5ddd98e33c2cdbe466255b52c0f` | 未签名（开源未购证书） |
+| 单用户安装包 | `release/MIRA-Setup-0.2.0.exe` | 49,198,931 B | `b1fe05178a7c5a1f5e113d71630f9140e868f7862bcb3ad644e04097b40fe917` | 未签名（首次运行 SmartScreen 提示属预期） |
 
 - **复现构建命令**：
   ```powershell
@@ -116,10 +117,10 @@
 
 | Agent | 传输协议 | 注册与配置 | 协议握手（stdio） | 独立对话与模型/思考强度 | 工具与权限路由 | 本地只读隔离 | 会话恢复模式 | 真实实连状态 |
 |---|---|---|---|---|---|---|---|---|
-| **Codex** (`codex`) | `codex_app_server_stdio` | 已完成（`gpt-6.3-astra` / `gpt-5.4`） | 子进程桩实测通过 | 契约已验证，支持自定义模型 | 专用权限接口已接通 | 未实测（待实连） | `live_resume`（协议层支持） | 功能已实现，实连未验（本机未检测到程序） |
-| **Neon** (`antigravity`) | `acp_stdio` | 已完成（`gemini-neon` / `carbon` / `helium`） | 子进程桩实测通过 | 契约已验证，禁静默降级 | 专用权限接口已接通 | 未实测（待实连） | `live_resume`（协议层支持） | 功能已实现，实连未验（本机未检测到程序） |
-| **DeepSeek** (`deepseek`) | `acp_stdio` | 已完成（默认未配置，`runtime_cwd` 独立） | 子进程桩实测通过 | 契约已验证（`deepseek-pro-4`） | 专用权限接口已接通 | 未实测（待实连） | `manual_handoff` / `history_only` | 未配置且实连未验 |
-| **Kimi** (`kimi`) | `acp_stdio` | 已完成（区分 `kimi-k3-vision` 读图模型） | 子进程桩实测通过 | 契约已验证（`kimi-k3` 系列） | 专用权限接口已接通 | 未实测（待实连） | `manual_handoff` / `history_only` | 功能已实现，实连未验（本机未检测到程序） |
+| **Codex** (`codex`) | `codex_app_server_stdio` | 已完成（`gpt-6.3-astra` / `gpt-6.2-astra` / `gpt-6.2-sol`） | 子进程桩实测通过 | 契约已验证，支持自定义模型 | 专用权限接口已接通 | 未实测（待实连） | `live_resume`（协议层支持） | 功能已实现，实连未验（本机未检测到程序） |
+| **Neon** (`antigravity`) | `acp_stdio` | 已完成（`gemini-4-neon` / `gemini-4-carbon` / `gemini-4-hydrogen` / `gemini-helium`） | 子进程桩实测通过 | 契约已验证，禁静默降级 | 专用权限接口已接通 | 未实测（待实连） | `manual_handoff` / `live_resume` | 功能已实现，实连未验（本机未检测到程序） |
+| **DeepSeek** (`deepseek`) | `acp_stdio` | 已完成（默认未配置，`deepseek-v4-pro` 纯文本 / `deepseek-flash` 多模态，`runtime_cwd` 独立） | 子进程桩实测通过 | 契约已验证（支持 `low/high/max` 与 `flash` 思考开关） | 专用权限接口已接通 | 未实测（待实连） | `history_only` | 未配置且实连未验 |
+| **Kimi** (`kimi`) | `acp_stdio` | 已完成（`k3.1-pro` / `k3.2-flash` / `kimi-for-coding` / `k3`，K3 全系原生多模态） | 子进程桩实测通过 | 契约已验证 | 专用权限接口已接通 | 未实测（待实连） | `live_resume` | 功能已实现，实连未验（本机未检测到程序） |
 | **Replay** (`replay`) | `local_replay` | 已完成（离线确定性回放） | 本地内嵌 | 始终标注“模拟” | 覆盖 4 场景契约 | 仅作用于合成数据 | `history_only` | 本地模拟（不计作实测在线） |
 
 ---
@@ -135,6 +136,7 @@
 | 干净冷启动（零假项目） | [01_clean_cold_start_dark.png](evidence/round2/01_clean_cold_start_dark.png) | — |
 | 概览（至多 2 张汇总卡） | [02_overview_dark.png](evidence/round2/02_overview_dark.png) | [07_overview_light.png](evidence/round2/07_overview_light.png) |
 | 主对话（T29 汇总 + 内嵌模型器） | [03_main_dispatch_dark.png](evidence/round2/03_main_dispatch_dark.png) | [08_main_dispatch_light.png](evidence/round2/08_main_dispatch_light.png) |
+| 主对话（树状分工 + 自动纠错修订分支） | [03b_main_dispatch_tree_dark.png](evidence/round2/03b_main_dispatch_tree_dark.png) | — |
 | 审批详情（待我处理） | [04_inbox_approval_dark.png](evidence/round2/04_inbox_approval_dark.png) | [09_inbox_approval_light.png](evidence/round2/09_inbox_approval_light.png) |
 | 结果审图（三栏联动 + 白底科研图） | [05_results_figure_dark.png](evidence/round2/05_results_figure_dark.png) | [10_results_figure_light.png](evidence/round2/10_results_figure_light.png) |
 | 科研记录与依赖影响链（T25） | [06_records_impact_dark.png](evidence/round2/06_records_impact_dark.png) | — |

@@ -30,27 +30,33 @@ class DeepSeekHarnessACPAdapter(SharedACPAdapter):
         return issues
 
     def supported_efforts(self, model_id: str | None = None) -> list[str]:
-        if (model_id or "deepseek-pro-4").lower() == "deepseek-chat":
-            return ["off"]
-        return ["low", "medium", "high", "xhigh"]
+        sel = (model_id or "deepseek-v4-pro").lower()
+        if "flash" in sel:
+            return ["off", "low", "medium", "high"]
+        return ["low", "high", "max"]
 
     def default_effort(self, model_id: str | None = None) -> str:
-        return "off" if (model_id or "").lower() == "deepseek-chat" else "high"
+        sel = (model_id or "deepseek-v4-pro").lower()
+        return "medium" if "flash" in sel else "high"
 
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
+        sel = (model_id or "deepseek-v4-pro").lower()
+        # DeepSeek-V4.1-Flash (`deepseek-flash`) supports native multimodal vision;
+        # DeepSeek-V4-Pro (`deepseek-v4-pro`) is text-only deep reasoning.
+        vision_capable = "flash" in sel or "vision" in sel
         return CapabilityMatrix(
             protocol_support={
-                "vision": False,
+                "vision": True,
                 "file_refs": True,
                 "session_resume": True,
                 "history_replay": False,  # Managed by local SQLite event store
                 "cancel": True,
                 "permission_requests": True,
                 "model_selection": True,
-                "mcp": False,
+                "mcp": True,
             },
             model_available={
-                "selected_model_vision": False,
+                "selected_model_vision": vision_capable,
                 "available_verified": False,
             },
             verified_local_isolation=False,

@@ -30,17 +30,21 @@ class KimiCodeACPAdapter(SharedACPAdapter):
         return issues
 
     def supported_efforts(self, model_id: str | None = None) -> list[str]:
-        selected = (model_id or "kimi-k3").lower()
-        if "thinking" in selected:
+        selected = (model_id or "k3.1-pro").lower()
+        if "pro" in selected or "coding" in selected:
             return ["low", "medium", "high", "xhigh"]
         return ["off", "low", "medium", "high"]
 
     def default_effort(self, model_id: str | None = None) -> str:
-        return "high" if "thinking" in (model_id or "").lower() else "medium"
+        selected = (model_id or "k3.1-pro").lower()
+        return "high" if ("pro" in selected or "coding" in selected) else "medium"
 
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
-        selected = (model_id or "kimi-k3").lower()
-        vision_capable = "vision" in selected
+        selected = (model_id or "k3.1-pro").lower()
+        # Kimi K3 / K3.1 Pro / K3.2 Flash / kimi-for-coding all support native multimodal vision
+        vision_capable = "text-only" not in selected and any(
+            tok in selected for tok in ("k3", "kimi-for-coding", "vision")
+        )
         return CapabilityMatrix(
             protocol_support={
                 "vision": True,
