@@ -528,6 +528,15 @@ export interface ApprovalItem {
   created_at: string;
 }
 
+export interface ProjectInputCandidate {
+  rel_path: string;
+  filename?: string;
+  pointer: string;
+  sample_key?: string;
+  evidence_ref: string;
+  sha256: string;
+}
+
 export interface DispatchFinalSummary {
   headline?: string;
   conclusion?: string;
@@ -541,6 +550,22 @@ export interface DispatchFinalSummary {
   evidence_sha256?: string;
   independent_review_passed?: boolean;
   live_response?: boolean;
+  is_test_stub?: boolean;
+  author_run_id?: string | null;
+  reviewer_run_id?: string | null;
+  candidate_inputs?: ProjectInputCandidate[];
+  validation_failures?: string[];
+  diagnostic?: {
+    unpaired_arithmetic_value?: number | null;
+    note?: string;
+    remediation?: string;
+  };
+  local_arithmetic_check?: {
+    passed: boolean;
+    computed_value?: number | null;
+    evidence_ref?: string;
+    evidence_sha256?: string;
+  };
   limitations?: string[];
   unverified_gaps?: string[];
   untouched_artifacts?: string[];

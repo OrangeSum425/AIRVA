@@ -19,6 +19,7 @@ import type {
   AgentProfile,
   ApprovalItem,
   DispatchRecord,
+  ProjectInputCandidate,
   ProjectSummary,
   ProjectTaskItem,
   WorkspaceMode,
@@ -44,6 +45,7 @@ interface MainDispatchViewProps {
 const DISPATCH_STATUS_MAP: Record<string, { label: string; cls: string }> = {
   completed: { label: '已完成汇总', cls: 'pill-pass' },
   awaiting_decision: { label: '等待你的决定', cls: 'pill-warn' },
+  awaiting_input_confirmation: { label: '待确认输入样本', cls: 'pill-warn' },
   awaiting_evidence: { label: '等待补充证据', cls: 'pill-warn' },
   pending_independent_review: { label: '待独立复核', cls: 'pill-warn' },
   running: { label: '协作推进中', cls: 'pill-accent' },
@@ -75,6 +77,33 @@ function formatDissentItem(item: string | Record<string, unknown>): string {
   return parts.length > 0 ? parts.join('：') : JSON.stringify(item);
 }
 
+const INLINE_MATH_MAP: Record<string, string> = {
+  Q_th: 'Q_{\\mathrm{th}}',
+  'P₀^on': 'P_0^{\\mathrm{on}}',
+  'P_0^on': 'P_0^{\\mathrm{on}}',
+  'P₀^off': 'P_0^{\\mathrm{off}}',
+  'P_0^off': 'P_0^{\\mathrm{off}}',
+  μ_corr: '\\mu_{\\mathrm{corr}}',
+  mu_corr: '\\mu_{\\mathrm{corr}}',
+};
+
+const INLINE_MATH_REGEX = /(Q_th|P₀\^on|P_0\^on|P₀\^off|P_0\^off|μ_corr|mu_corr)/g;
+
+function ScientificText({ text }: { text: string }) {
+  const parts = text.split(INLINE_MATH_REGEX);
+  return (
+    <>
+      {parts.map((part, idx) => {
+        const tex = INLINE_MATH_MAP[part];
+        if (tex) {
+          return <MathFormula key={idx} tex={tex} displayMode={false} />;
+        }
+        return <span key={idx}>{part}</span>;
+      })}
+    </>
+  );
+}
+
 export function MainDispatchView({
   workspaceMode,
   project,
@@ -97,6 +126,8 @@ export function MainDispatchView({
   const [decisionBusyId, setDecisionBusyId] = useState<string | null>(null);
   const [decisionReasons, setDecisionReasons] = useState<Record<string, string>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [projectInputs, setProjectInputs] = useState<ProjectInputCandidate[]>([]);
+  const [selectedEvidenceRef, setSelectedEvidenceRef] = useState<string>('');
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const realAgents = agents.filter((a) => a.id !== 'replay');
@@ -119,6 +150,27 @@ export function MainDispatchView({
     void loadDispatches();
   }, [task.id]);
 
+  useEffect(() => {
+    if (workspaceMode !== 'real') {
+      setProjectInputs([]);
+      setSelectedEvidenceRef('');
+      return;
+    }
+    let alive = true;
+    void api
+      .listProjectInputs(project.id)
+      .then((res) => {
+        if (!alive) return;
+        setProjectInputs(Array.isArray(res.inputs) ? res.inputs : []);
+      })
+      .catch(() => {
+        if (alive) setProjectInputs([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [project.id, workspaceMode]);
+
   const copyId = async (id: string) => {
     const bridge = getDesktopBridge();
     if (bridge) {
@@ -130,16 +182,31 @@ export function MainDispatchView({
     window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1500);
   };
 
-  const handleSubmitGoal = async (overrideGoal?: string, scenarioOverride = 'auto') => {
+  const handleSubmitGoal = async (
+    overrideGoal?: string,
+    scenarioOverride = 'auto',
+    explicitTarget?: { input_files: string[]; input_pointer?: string | null }
+  ) => {
     const text = (overrideGoal ?? goalInput).trim();
     if (!text) return;
     setSubmitting(true);
     try {
+      let chosenFiles = explicitTarget?.input_files;
+      let chosenPtr = explicitTarget?.input_pointer;
+      if (!chosenFiles && selectedEvidenceRef) {
+        const found = projectInputs.find((x) => x.evidence_ref === selectedEvidenceRef);
+        if (found) {
+          chosenFiles = [found.rel_path];
+          chosenPtr = found.pointer || null;
+        }
+      }
       const res = await api.submitDispatch(task.id, {
         goal_text: text,
         mode: dispatchMode,
         pinned_agent_id: dispatchMode === 'direct_agent' ? activeAgentId : null,
         scenario: scenarioOverride,
+        input_files: chosenFiles,
+        input_pointer: chosenPtr,
       });
       if (!overrideGoal) setGoalInput('');
       await loadDispatches();
@@ -497,9 +564,85 @@ export function MainDispatchView({
                         {fs.headline || '协作汇总结论'}
                       </h3>
 
+                      {/* Failure-First Banner when validation or independent review failed (Codex P0-3) */}
+                      {fs.validation_failures && fs.validation_failures.length > 0 && (
+                        <div
+                          style={{
+                            padding: '9px 12px',
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'var(--fail-bg)',
+                            border: '1px solid var(--fail-border)',
+                            color: 'var(--fail-fg)',
+                            fontSize: 13,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 4,
+                          }}
+                        >
+                          <div style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <AlertTriangle size={13} />
+                            输入核验失败原因（未输出正式点估计）
+                          </div>
+                          {fs.validation_failures.map((errMsg, idx) => (
+                            <div key={idx}>· {errMsg}</div>
+                          ))}
+                        </div>
+                      )}
+
                       <div style={{ color: 'var(--text-primary)', whiteSpace: 'pre-wrap' }}>
-                        {fs.conclusion || fs.answer || fs.blocked_reason || d.progress_summary}
+                        <ScientificText text={fs.conclusion || fs.answer || fs.blocked_reason || d.progress_summary} />
                       </div>
+
+                      {/* In-place Candidate Input Confirmation Chips (Codex P0-1, zero sub-session required!) */}
+                      {d.status === 'awaiting_input_confirmation' &&
+                        fs.candidate_inputs &&
+                        fs.candidate_inputs.length > 0 && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 8,
+                              padding: '10px 12px',
+                              borderRadius: 'var(--radius-sm)',
+                              background: 'var(--bg-canvas)',
+                              border: '1px solid var(--warn-border)',
+                            }}
+                            data-testid={`input-confirm-${d.id}`}
+                          >
+                            <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--warn-fg)' }}>
+                              请选择本次要核验的具体文件与样本节点：
+                            </div>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                              {fs.candidate_inputs.map((cand) => (
+                                <button
+                                  key={cand.evidence_ref}
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={submitting}
+                                  onClick={() =>
+                                    void handleSubmitGoal(d.goal_text, 'auto', {
+                                      input_files: [cand.rel_path],
+                                      input_pointer: cand.pointer || null,
+                                    })
+                                  }
+                                >
+                                  仅核验 {cand.evidence_ref} ({cand.sha256.slice(0, 8)})
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                      {/* Optional collapsed diagnostic reference on validation failure (NEVER placed in formal conclusion) */}
+                      {fs.diagnostic && fs.diagnostic.note && (
+                        <details className="quiet-disclosure">
+                          <summary>查看排错诊断与修正建议（非正式结果）</summary>
+                          <div className="quiet-disclosure-body" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <div>{fs.diagnostic.note}</div>
+                            {fs.diagnostic.remediation && <div>建议：{fs.diagnostic.remediation}</div>}
+                          </div>
+                        </details>
+                      )}
 
                       {fs.formula_tex && (
                         <div className="formula-box">
@@ -677,6 +820,24 @@ export function MainDispatchView({
                 onToast={onToast}
                 placement="up"
               />
+
+              {workspaceMode === 'real' && projectInputs.length > 0 && (
+                <select
+                  className="select-clean"
+                  style={{ maxWidth: 210, fontSize: 12, padding: '3px 7px' }}
+                  data-testid="composer-evidence-select"
+                  title="指定本项目要核验的具体输入文件与样本节点"
+                  value={selectedEvidenceRef}
+                  onChange={(e) => setSelectedEvidenceRef(e.target.value)}
+                >
+                  <option value="">自动识别样本 ({projectInputs.length})</option>
+                  {projectInputs.map((inp) => (
+                    <option key={inp.evidence_ref} value={inp.evidence_ref}>
+                      {inp.evidence_ref} ({inp.sha256.slice(0, 6)})
+                    </option>
+                  ))}
+                </select>
+              )}
 
               <CurrentAgentCapabilitiesMenu agent={currentAgent} placement="up" />
             </div>

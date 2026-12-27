@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import uuid
 from pathlib import Path
@@ -31,7 +32,8 @@ from ..config import SYNTHETIC_DIR
 from ..db import Database, append_event, append_inbox_event, record_dispatch_telemetry, utc_now_iso
 from ..security import PathSecurityError, resolve_authorized_path, sha256_file
 from .inbox_records import InboxAndRecordsService
-from .recompute import recompute_dual_window_occupancy
+from .live_executor import LiveAgentExecutor, LiveTurnReceipt
+from .recompute import RecomputationResult, parse_strict_count_int, recompute_dual_window_occupancy
 from .review_engine import ActionError
 
 
@@ -125,9 +127,13 @@ class DispatchEngine:
         prov_labels = {
             "verified_project_input": "项目本地输入核验",
             "live_agent_response": "实时 Agent 返回",
+            "live_multi_agent_verified": "双 Agent 独立实跑复核",
+            "live_stub_verified": "受控协议桩双端实跑",
             "synthetic_demo": "离线合成演示",
             "blocked_missing_input": "缺少项目输入（已阻断）",
+            "awaiting_input_confirmation": "待确认具体输入样本",
             "blocked": "条件未满足（已阻断）",
+            "failed_validation": "输入核验未通过",
             "unverified_legacy": "来源待核实（历史记录）",
         }
         return {
@@ -213,6 +219,7 @@ class DispatchEngine:
         available_agent_ids: list[str] | None = None,
         scenario: str = "auto",
         input_files: list[str] | None = None,
+        input_pointer: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         goal = goal_text.strip()
@@ -228,11 +235,14 @@ class DispatchEngine:
             if prev:
                 return json.loads(prev["response_json"])
 
+        # Phase 1: Prepare metadata & enforce workspace/agent policy in a short transaction (release lock before any live stdio I/O!)
         with self.db.transaction() as conn:
-            task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            if not task:
+            task_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not task_row:
                 raise ActionError(404, f"任务不存在: {task_id}")
-            proj = conn.execute("SELECT * FROM projects WHERE id = ?", (task["project_id"],)).fetchone()
+            proj_row = conn.execute("SELECT * FROM projects WHERE id = ?", (task_row["project_id"],)).fetchone()
+            task = dict(task_row)
+            proj = dict(proj_row)
             is_demo_project = bool(proj["is_demo"]) and self.workspace_mode == "demo"
 
             # Hard guard: real workspace NEVER runs demo-only preset scenarios!
@@ -291,14 +301,14 @@ class DispatchEngine:
             dispatch_id = f"disp_{uuid.uuid4().hex[:10]}"
 
             profiles = {
-                r["id"]: r
+                r["id"]: dict(r)
                 for r in conn.execute("SELECT * FROM agent_profiles WHERE id != 'replay'").fetchall()
             }
 
-            # Resolve available agents honestly:
-            # - In real mode: only server-verified connections (probe_status == 'verified_ready')
-            #   unless caller explicitly specifies controlled test agents (still filtered by known profiles; empty list = 0!).
-            # - In demo mode: configured demo profiles, strictly honoring explicit available_agent_ids (including [] or [single]!).
+            # Resolve available agents honestly (Codex Review P0-2):
+            # - In REAL mode: ONLY server-verified connections (`probe_status == 'verified_ready'` AND `verified_isolation == 1`).
+            #   Client `available_agent_ids` may ONLY narrow the server-verified set, NEVER add unverified names!
+            # - In DEMO mode: configured demo profiles, strictly honoring explicit `available_agent_ids` (including [] or [single]).
             if is_demo_project:
                 if available_agent_ids is not None:
                     avail_list = [a for a in dict.fromkeys(available_agent_ids) if a in profiles]
@@ -309,25 +319,79 @@ class DispatchEngine:
                         if p["probe_status"] != "unconfigured" and bool(p["executable"])
                     ]
             else:
-                verified_in_db = [
-                    aid for aid, p in profiles.items() if p["probe_status"] == "verified_ready"
+                server_verified = [
+                    aid
+                    for aid, p in profiles.items()
+                    if p["probe_status"] == "verified_ready"
+                    and bool(p.get("verified_isolation"))
+                    and not bool(p.get("is_simulated"))
                 ]
                 if available_agent_ids is not None:
-                    avail_list = [a for a in dict.fromkeys(available_agent_ids) if a in profiles]
+                    # Narrowing filter ONLY: intersection with server_verified!
+                    avail_list = [a for a in dict.fromkeys(available_agent_ids) if a in server_verified]
                 else:
-                    avail_list = verified_in_db
+                    avail_list = server_verified
 
-            avail_set = set(avail_list)
+        avail_set = set(avail_list)
 
+        # Phase 2: Route cleanly — REAL workspace runs outside DB write lock during subprocess I/O!
+        if not is_demo_project:
             # Check pinned unavailable agent rule (T31: NEVER silently substitute!)
+            if pinned_agent_id and pinned_agent_id not in avail_set:
+                with self.db.transaction() as conn:
+                    p_row = profiles.get(pinned_agent_id)
+                    p_name = p_row["display_name"] if p_row else pinned_agent_id
+                    missing_msg = (
+                        p_row["probe_message"]
+                        if p_row and p_row["probe_message"]
+                        else f"指定的 Agent '{pinned_agent_id}' 当前未完成实连与隔离验证。"
+                    )
+                    self._insert_blocked_dispatch_in_tx(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        project=proj,
+                        task=task,
+                        main_session_id=main_session_id,
+                        plan_version=plan_version,
+                        goal=goal,
+                        mode=mode,
+                        pinned_agent_id=pinned_agent_id,
+                        status="blocked_unavailable",
+                        provenance_status="blocked",
+                        progress_summary=f"指定 Agent（{p_name}）当前未实连或未通过隔离验证，已阻断且未静默替换。",
+                        headline=f"指定的 {p_name} 不可用，任务已阻断",
+                        blocked_reason=missing_msg,
+                        step_key="pinned_agent_blocked",
+                        step_title=f"等待指定 Agent：{p_name}",
+                        step_agent=pinned_agent_id,
+                        extra_summary={"no_silent_swap": True, "live_response": False},
+                    )
+                    row_after = conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone()
+                    resp = {"ok": True, "dispatch_id": dispatch_id, "state": self._serialize_dispatch_row(conn, row_after)}
+                    self._store_idempotency(conn, req_key, task_id, resp)
+                    return resp
+
+            return self._execute_real_workspace_dispatch(
+                dispatch_id=dispatch_id,
+                req_key=req_key,
+                project=proj,
+                task=task,
+                main_session_id=main_session_id,
+                plan_version=plan_version,
+                goal=goal,
+                mode=mode,
+                pinned_agent_id=pinned_agent_id,
+                avail_list=avail_list,
+                profiles=profiles,
+                input_files=input_files,
+                input_pointer=input_pointer,
+            )
+
+        # Demo workspace path
+        with self.db.transaction() as conn:
             if pinned_agent_id and pinned_agent_id not in avail_set:
                 p_row = profiles.get(pinned_agent_id)
                 p_name = p_row["display_name"] if p_row else pinned_agent_id
-                missing_msg = (
-                    p_row["probe_message"]
-                    if p_row and p_row["probe_message"]
-                    else f"指定的 Agent '{pinned_agent_id}' 当前未建立可用连接。"
-                )
                 self._insert_blocked_dispatch_in_tx(
                     conn,
                     dispatch_id=dispatch_id,
@@ -340,33 +404,13 @@ class DispatchEngine:
                     pinned_agent_id=pinned_agent_id,
                     status="blocked_unavailable",
                     provenance_status="blocked",
-                    progress_summary=f"指定 Agent（{p_name}）当前未实连或不可用，已阻断且未静默替换。",
+                    progress_summary=f"指定 Agent（{p_name}）当前不可用，已阻断且未静默替换。",
                     headline=f"指定的 {p_name} 不可用，任务已阻断",
-                    blocked_reason=missing_msg,
+                    blocked_reason=f"Agent '{pinned_agent_id}' 当前不在可用列表中。",
                     step_key="pinned_agent_blocked",
                     step_title=f"等待指定 Agent：{p_name}",
                     step_agent=pinned_agent_id,
                     extra_summary={"no_silent_swap": True, "live_response": False},
-                )
-                resp = {"ok": True, "dispatch_id": dispatch_id, "state": self._serialize_dispatch_row(conn, conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone())}
-                self._store_idempotency(conn, req_key, task_id, resp)
-                return resp
-
-            # Route cleanly: REAL workspace path vs DEMO workspace path
-            if not is_demo_project:
-                self._dispatch_real_workspace_in_tx(
-                    conn,
-                    dispatch_id=dispatch_id,
-                    project=proj,
-                    task=task,
-                    main_session_id=main_session_id,
-                    plan_version=plan_version,
-                    goal=goal,
-                    mode=mode,
-                    pinned_agent_id=pinned_agent_id,
-                    avail_list=avail_list,
-                    profiles=profiles,
-                    input_files=input_files,
                 )
             else:
                 self._dispatch_demo_workspace_in_tx(
@@ -400,180 +444,375 @@ class DispatchEngine:
             return result
 
     # ------------------------------------------------------------------
-    # REAL WORKSPACE DISPATCH (ZERO synthetic fallback, real project input!)
+    # REAL WORKSPACE INPUT DISCOVERY & UNAMBIGUOUS BINDING (Codex P0-1)
     # ------------------------------------------------------------------
-    def _discover_project_count_files(
-        self, authorized_root: str, explicit_files: list[str] | None = None
-    ) -> list[tuple[Path, dict[str, Any], str]]:
-        """Inspect ONLY files inside project's authorized_root for verifiable dual-window/count JSON tables."""
+    @staticmethod
+    def _looks_like_count_node(obj: Any) -> bool:
+        if not isinstance(obj, dict):
+            return False
+        count_keys = {
+            "n_triggers",
+            "n_on_below",
+            "n_off_below",
+            "n_on_total",
+            "n_off_total",
+            "n_on_below_threshold",
+            "n_off_below_threshold",
+        }
+        return len(count_keys.intersection(obj.keys())) >= 2
+
+    def list_project_input_candidates(
+        self,
+        authorized_root: str,
+        explicit_files: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Enumerate EVERY count-table candidate across authorized JSON files & nested sample nodes.
+
+        Returns `(candidates, missing_explicit_files)`. Order-independent for binding!
+        """
         root = Path(authorized_root)
         if not root.exists() or not root.is_dir():
-            return []
+            return [], list(explicit_files or [])
 
-        candidates: list[Path] = []
+        root_resolved = root.resolve()
+        files_to_scan: list[Path] = []
+        missing_explicit: list[str] = []
+
         if explicit_files:
             for rel in explicit_files:
                 try:
                     p = resolve_authorized_path(root, rel)
                     if p.exists() and p.is_file():
-                        candidates.append(p)
+                        files_to_scan.append(p)
+                    else:
+                        missing_explicit.append(rel)
                 except PathSecurityError:
-                    continue
+                    missing_explicit.append(rel)
         else:
-            # Shallow deterministic scan (max depth 2) strictly inside authorized_root
+            seen_paths: set[Path] = set()
             for p in sorted(root.glob("*.json")) + sorted(root.glob("*/*.json")):
                 if p.is_file() and p.stat().st_size <= 5_000_000:
-                    candidates.append(p)
+                    rp = p.resolve()
+                    if rp not in seen_paths:
+                        seen_paths.add(rp)
+                        files_to_scan.append(rp)
 
-        found: list[tuple[Path, dict[str, Any], str]] = []
-        for p in candidates:
+        candidates: list[dict[str, Any]] = []
+        for p in files_to_scan:
             try:
                 doc = json.loads(p.read_text(encoding="utf-8"))
             except Exception:
                 continue
             if not isinstance(doc, dict):
                 continue
-            # Check if root dict or any first-level subdict holds dual-window counts
-            def _is_count_node(obj: Any) -> bool:
-                if not isinstance(obj, dict):
-                    return False
-                has_canonical = {"n_triggers", "n_on_below", "n_off_below"}.issubset(obj.keys())
-                has_split = {"n_on_total", "n_off_total"}.issubset(obj.keys()) and (
-                    ("n_on_below" in obj or "n_on_below_threshold" in obj)
-                    and ("n_off_below" in obj or "n_off_below_threshold" in obj)
-                )
-                return has_canonical or has_split
+            rel_path = p.relative_to(root_resolved).as_posix()
+            file_sha = sha256_file(p)
+            filename = p.name
+            stem = p.stem
 
-            pointer = ""
-            if _is_count_node(doc):
-                pointer = ""
+            if self._looks_like_count_node(doc):
+                candidates.append(
+                    {
+                        "path": p,
+                        "rel_path": rel_path,
+                        "filename": filename,
+                        "stem": stem,
+                        "pointer": "",
+                        "sample_key": "",
+                        "evidence_ref": rel_path,
+                        "sha256": file_sha,
+                        "doc": doc,
+                        "node": doc,
+                    }
+                )
             else:
                 for k, v in doc.items():
-                    if _is_count_node(v):
-                        pointer = f"/{k}"
-                        break
-                else:
-                    continue
-            found.append((p, doc, pointer))
-        return found
+                    if self._looks_like_count_node(v):
+                        ptr = f"/{k}"
+                        candidates.append(
+                            {
+                                "path": p,
+                                "rel_path": rel_path,
+                                "filename": filename,
+                                "stem": stem,
+                                "pointer": ptr,
+                                "sample_key": str(k),
+                                "evidence_ref": f"{rel_path}#{ptr}",
+                                "sha256": file_sha,
+                                "doc": doc,
+                                "node": v,
+                            }
+                        )
+                    elif isinstance(v, dict):
+                        for k2, v2 in v.items():
+                            if self._looks_like_count_node(v2):
+                                ptr = f"/{k}/{k2}"
+                                candidates.append(
+                                    {
+                                        "path": p,
+                                        "rel_path": rel_path,
+                                        "filename": filename,
+                                        "stem": stem,
+                                        "pointer": ptr,
+                                        "sample_key": str(k2),
+                                        "evidence_ref": f"{rel_path}#{ptr}",
+                                        "sha256": file_sha,
+                                        "doc": doc,
+                                        "node": v2,
+                                    }
+                                )
+        return candidates, missing_explicit
 
-    def _dispatch_real_workspace_in_tx(
+    @staticmethod
+    def _token_in_goal(token: str, goal_lower: str) -> bool:
+        tok = token.strip().lower()
+        if not tok:
+            return False
+        pattern = r"(?<![a-z0-9_])" + re.escape(tok) + r"(?![a-z0-9_])"
+        return bool(re.search(pattern, goal_lower))
+
+    @staticmethod
+    def _is_dual_window_intent(goal: str) -> bool:
+        low = goal.lower()
+        # Reject clearly unrelated physics / analysis queries even if count tables happen to sit in the folder!
+        unrelated_markers = ("dsnb", "本底样本的事件数", "能谱拟合", "能谱", "spectrum", "事例重建")
+        if any(m in low for m in unrelated_markers):
+            return False
+        dw_markers = (
+            "双窗",
+            "占有数",
+            "occupancy",
+            "mu_corr",
+            "μ_corr",
+            "零计数",
+            "未过阈",
+            "触发配对",
+            "计数表",
+            "核算本项目",
+            "核算计数",
+            "核验计数",
+            "这份样本",
+            "本文件",
+        )
+        return any(m in low for m in dw_markers)
+
+    def _resolve_input_target(
         self,
-        conn: sqlite3.Connection,
-        *,
-        dispatch_id: str,
-        project: sqlite3.Row,
-        task: sqlite3.Row,
-        main_session_id: str,
-        plan_version: int,
+        authorized_root: str,
         goal: str,
-        mode: str,
-        pinned_agent_id: str | None,
-        avail_list: list[str],
-        profiles: dict[str, sqlite3.Row],
-        input_files: list[str] | None,
-    ) -> None:
-        now = utc_now_iso()
+        *,
+        input_files: list[str] | None = None,
+        input_pointer: str | None = None,
+    ) -> tuple[str, list[dict[str, Any]], str]:
+        """Resolve exact `(file, pointer, sha256)` target unambiguously.
 
-        # 1. Direct single-agent question in REAL mode: NEVER fake an answer by echoing the prompt!
-        if mode == "direct_agent":
-            target_id = pinned_agent_id or project["default_agent_id"] or "codex"
-            p_row = profiles.get(target_id)
-            p_name = p_row["display_name"] if p_row else target_id
-            # Only verified_ready agents with live handshake may produce direct answers
-            if target_id not in avail_list or not p_row or p_row["probe_status"] != "verified_ready":
-                self._insert_blocked_dispatch_in_tx(
-                    conn,
-                    dispatch_id=dispatch_id,
-                    project=project,
-                    task=task,
-                    main_session_id=main_session_id,
-                    plan_version=plan_version,
-                    goal=goal,
-                    mode=mode,
-                    pinned_agent_id=target_id,
-                    status="blocked_unavailable",
-                    provenance_status="blocked",
-                    progress_summary=f"{p_name} 当前未完成实连握手，无法在真实工作区返回回答。",
-                    headline=f"{p_name} 尚未实连，未返回虚拟回答",
-                    blocked_reason=f"Agent '{target_id}' 当前探测状态为 '{p_row['probe_status'] if p_row else 'unknown'}'，未通过真实连接验证。系统禁止以离线复述充当真实模型答复。",
-                    step_key="direct_agent_unconnected",
-                    step_title=f"检查 {p_name} 真实连接状态",
-                    step_agent=target_id,
-                    extra_summary={"live_response": False},
-                )
-                return
-
-        # 2. Check verifiable project input files strictly inside project.authorized_root!
-        discovered = self._discover_project_count_files(project["authorized_root"], input_files)
-        if not discovered:
-            self._insert_blocked_dispatch_in_tx(
-                conn,
-                dispatch_id=dispatch_id,
-                project=project,
-                task=task,
-                main_session_id=main_session_id,
-                plan_version=plan_version,
-                goal=goal,
-                mode=mode,
-                pinned_agent_id=pinned_agent_id,
-                status="blocked_missing_input",
-                provenance_status="blocked_missing_input",
-                progress_summary="授权项目目录内未找到可核验的数据文件，已阻断（未读取内置示例数据）。",
-                headline="缺少项目数据输入，无法生成核验结论",
-                blocked_reason=(
-                    f"在授权工作目录（{project['authorized_root']}）中未发现可核验的数据表或样本输入。"
-                    "请先放入本项目的输入数据文件或指定路径；真实工作区严禁借用内置合成示例数据生成通过结论。"
-                ),
-                step_key="check_project_inputs",
-                step_title="核查项目授权目录中的可核验输入",
-                step_agent=None,
-                extra_summary={
-                    "source_verified": False,
-                    "input_files_checked": [],
-                    "review_status": "缺少输入·未核验",
-                },
+        Returns `(outcome, candidates, message)` where `outcome` is:
+        - `'matched'`   -> `candidates` has len == 1
+        - `'ambiguous'` -> `candidates` has len > 1 (caller MUST ask user to confirm; NEVER guess!)
+        - `'missing'`   -> `candidates` is empty or unrelated
+        """
+        candidates, missing_explicit = self.list_project_input_candidates(authorized_root, input_files)
+        if missing_explicit:
+            return (
+                "missing",
+                [],
+                f"未在授权项目目录中找到指定的输入文件：{', '.join(missing_explicit)}。",
             )
-            return
 
-        # 3. Compute strictly from THIS project's own authorized file!
-        data_path, doc, pointer = discovered[0]
-        rel_ref = data_path.relative_to(Path(project["authorized_root"]).resolve()).as_posix()
-        file_sha = sha256_file(data_path)
-        ev_ref = f"{rel_ref}#{pointer}" if pointer else rel_ref
+        # Explicit pointer narrowing if provided
+        if input_pointer is not None and input_pointer.strip() != "":
+            norm_ptr = input_pointer.strip()
+            if not norm_ptr.startswith("/"):
+                norm_ptr = f"/{norm_ptr}"
+            ptr_matches = [
+                c
+                for c in candidates
+                if c["pointer"].lower() == norm_ptr.lower()
+                or c["sample_key"].lower() == norm_ptr.lstrip("/").lower()
+            ]
+            if len(ptr_matches) == 1:
+                return "matched", ptr_matches, ""
+            if len(ptr_matches) > 1:
+                return "ambiguous", ptr_matches, f"多个文件均包含样本节点 {norm_ptr}，请明确指定具体文件。"
+            return "missing", [], f"在选定文件中未找到样本指针 '{norm_ptr}'。"
 
-        node = doc if not pointer else doc[pointer.lstrip("/")]
+        # If caller explicitly selected input_files
+        if input_files:
+            if len(candidates) == 1:
+                return "matched", candidates, ""
+            if len(candidates) == 0:
+                return "missing", [], f"指定文件 {', '.join(input_files)} 中未包含可核验的双窗计数结构。"
+            # Multiple sample nodes inside the explicitly chosen file -> check goal for sample_key
+            goal_low = goal.lower()
+            sample_hits = [
+                c for c in candidates if c["sample_key"] and self._token_in_goal(c["sample_key"], goal_low)
+            ]
+            if len(sample_hits) == 1:
+                return "matched", sample_hits, ""
+            return (
+                "ambiguous",
+                candidates,
+                f"文件 {candidates[0]['rel_path']} 包含多个样本节点（{', '.join(c['sample_key'] for c in candidates)}），请明确指定具体样本。",
+            )
+
+        # Natural-language binding from goal_text (100% order-independent!)
+        goal_low = goal.lower()
+
+        # 1. If user explicitly wrote any `*.json` filename that doesn't exist in project -> missing!
+        mentioned_jsons = re.findall(r"(?<![a-z0-9_\-.])([a-z0-9_\-./]+\.json)(?![a-z0-9_\-.])", goal_low)
+        if mentioned_jsons:
+            exact_file_hits = [
+                c
+                for c in candidates
+                if c["rel_path"].lower() in mentioned_jsons or c["filename"].lower() in mentioned_jsons
+            ]
+            if not exact_file_hits:
+                return (
+                    "missing",
+                    [],
+                    f"提问中指定了 {', '.join(mentioned_jsons)}，但授权项目目录中不存在该文件或该文件不含双窗计数结构。",
+                )
+            if len(exact_file_hits) == 1:
+                return "matched", exact_file_hits, ""
+            # Narrow by sample_key inside that file if mentioned
+            sample_hits = [
+                c
+                for c in exact_file_hits
+                if (c["sample_key"] and self._token_in_goal(c["sample_key"], goal_low))
+                or (c["pointer"] and c["pointer"].lower() in goal_low)
+            ]
+            if len(sample_hits) == 1:
+                return "matched", sample_hits, ""
+            return (
+                "ambiguous",
+                exact_file_hits,
+                "匹配到多个候选样本节点，请在下方确认本次要核验的具体样本。",
+            )
+
+        # 2. Match by exact sample_key / pointer or unambiguous file stem
+        key_hits = [
+            c
+            for c in candidates
+            if (c["sample_key"] and self._token_in_goal(c["sample_key"], goal_low))
+            or (c["pointer"] and c["pointer"].lower() in goal_low)
+        ]
+        if len(key_hits) == 1:
+            return "matched", key_hits, ""
+        if len(key_hits) > 1:
+            return "ambiguous", key_hits, "提问匹配到多个样本节点，请确认具体目标。"
+
+        stem_hits = [
+            c
+            for c in candidates
+            if (len(c["stem"]) >= 2 and self._token_in_goal(c["stem"], goal_low))
+            or (
+                len(c["stem"]) == 1
+                and bool(re.search(rf"(?:样本|文件|table|sample)\s*{re.escape(c['stem'].lower())}(?![a-z0-9_])", goal_low))
+            )
+        ]
+        if len(stem_hits) == 1:
+            return "matched", stem_hits, ""
+        if len(stem_hits) > 1:
+            return "ambiguous", stem_hits, "提问匹配到多个候选文件，请确认具体目标。"
+
+        # 3. No explicit filename/sample matched -> enforce strict Task Intent Guard!
+        if not self._is_dual_window_intent(goal):
+            avail_desc = "、".join(c["evidence_ref"] for c in candidates[:6])
+            extra = f"（目录中仅检测到双窗计数候选：{avail_desc}，系统不会将其自动套用于无关问题。）" if avail_desc else ""
+            return (
+                "missing",
+                [],
+                f"当前问题未匹配到对应输入文件或样本节点{extra}请放入匹配数据或在输入框旁显式选择证据文件。",
+            )
+
+        if len(candidates) == 0:
+            return (
+                "missing",
+                [],
+                f"在授权工作目录（{authorized_root}）中未发现可核验的双窗计数文件。请放入本项目的数据文件或指定路径。",
+            )
+        if len(candidates) == 1:
+            return "matched", candidates, ""
+        return (
+            "ambiguous",
+            candidates,
+            f"授权项目目录中存在 {len(candidates)} 个候选样本（{'、'.join(c['evidence_ref'] for c in candidates[:6])}），系统禁止默认任选第一份，请在下方点选要核验的具体样本。",
+        )
+
+    # ------------------------------------------------------------------
+    # REAL WORKSPACE EXECUTION (Strict Validation + Real Stdio Executor)
+    # ------------------------------------------------------------------
+    def _validate_and_recompute_candidate(self, cand: dict[str, Any]) -> tuple[RecomputationResult, dict[str, Any]]:
+        """Validate ALL raw count fields strictly (no float truncation, no HTTP 500 on strings) & run recompute."""
+        node = cand["node"]
+        ev_ref = cand["evidence_ref"]
         raw_n_trig = node.get("n_triggers")
         raw_n_on = node.get("n_on_total", raw_n_trig)
         raw_n_off = node.get("n_off_total", raw_n_trig)
         raw_on_below = node.get("n_on_below", node.get("n_on_below_threshold"))
         raw_off_below = node.get("n_off_below", node.get("n_off_below_threshold"))
 
-        n_on = int(raw_n_on) if raw_n_on is not None else 0
-        n_off = int(raw_n_off) if raw_n_off is not None else 0
-        n_on_below = int(raw_on_below) if raw_on_below is not None else None
-        n_off_below = int(raw_off_below) if raw_off_below is not None else None
+        pre_errors: list[str] = []
+        n_trig_i, err_trig = (
+            parse_strict_count_int(raw_n_trig, "n_triggers（总触发数）")
+            if raw_n_trig is not None
+            else (None, None)
+        )
+        if err_trig:
+            pre_errors.append(err_trig)
+        n_on_i, err_on_tot = parse_strict_count_int(raw_n_on, "n_on_total（观测窗总触发数）")
+        if err_on_tot:
+            pre_errors.append(err_on_tot)
+        n_off_i, err_off_tot = parse_strict_count_int(raw_n_off, "n_off_total（参考窗总触发数）")
+        if err_off_tot:
+            pre_errors.append(err_off_tot)
+        n_on_below_i, err_on_b = parse_strict_count_int(raw_on_below, "n_on_below（观测窗未过阈计数）")
+        if err_on_b:
+            pre_errors.append(err_on_b)
+        n_off_below_i, err_off_b = parse_strict_count_int(raw_off_below, "n_off_below（参考窗未过阈计数）")
+        if err_off_b:
+            pre_errors.append(err_off_b)
+
+        if pre_errors:
+            msg = "；".join(pre_errors)
+            return (
+                RecomputationResult(
+                    passed=False,
+                    status="fail",
+                    method="independent_recompute",
+                    evidence_ref=ev_ref,
+                    failures=pre_errors,
+                    summary=msg,
+                    independent_steps=[
+                        {"step": "field_validation", "label": "原始计数字段严格校验", "detail": msg, "ok": False}
+                    ],
+                ),
+                {"n_on_total": raw_n_on, "n_off_total": raw_n_off, "n_on_below": raw_on_below, "n_off_below": raw_off_below},
+            )
+
+        assert n_on_i is not None and n_off_i is not None and n_on_below_i is not None and n_off_below_i is not None
+        effective_n_trig = n_trig_i if n_trig_i is not None else n_on_i
 
         normalized_node: dict[str, Any] = {
-            "n_triggers": raw_n_trig if raw_n_trig is not None else raw_n_on,
-            "n_on_below": raw_on_below,
-            "n_off_below": raw_off_below,
+            "n_triggers": effective_n_trig,
+            "n_on_below": n_on_below_i,
+            "n_off_below": n_off_below_i,
         }
         if "trigger_ids_on" in node:
             normalized_node["trigger_ids_on"] = node["trigger_ids_on"]
         if "trigger_ids_off" in node:
             normalized_node["trigger_ids_off"] = node["trigger_ids_off"]
 
-        p0_on = (n_on_below / n_on) if (n_on > 0 and n_on_below is not None) else None
-        p0_off = (n_off_below / n_off) if (n_off > 0 and n_off_below is not None) else None
+        p0_on = (n_on_below_i / n_on_i) if n_on_i > 0 else None
+        p0_off = (n_off_below_i / n_off_i) if n_off_i > 0 else None
         expected_mu = (
             -math.log(p0_on / p0_off)
             if (p0_on is not None and p0_off is not None and p0_on > 0 and p0_off > 0)
             else 0.0
         )
         reported_payload = {
-            "n_on_total": raw_n_on,
-            "n_off_total": raw_n_off,
+            "n_on_total": n_on_i,
+            "n_off_total": n_off_i,
             "p0_on": p0_on,
             "p0_off": p0_off,
         }
@@ -585,249 +824,895 @@ class DispatchEngine:
             atol=1e-5,
             evidence_ref=ev_ref,
         )
+        meta = {
+            "n_triggers": effective_n_trig,
+            "n_on_total": n_on_i,
+            "n_off_total": n_off_i,
+            "n_on_below": n_on_below_i,
+            "n_off_below": n_off_below_i,
+            "p0_on": p0_on,
+            "p0_off": p0_off,
+        }
+        return recomp, meta
 
-        # 4. Enforce strict 0-agent / 1-agent / >=2-distinct-agent reviewer independence!
+    def _finalize_real_response(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        dispatch_id: str,
+        req_key: str,
+        project_id: str,
+        task_id: str,
+        plan_version: int,
+        goal: str,
+    ) -> dict[str, Any]:
+        append_inbox_event(
+            conn,
+            project_id,
+            "dispatch_updated",
+            f"主对话计划 v{plan_version}：{goal[:36]}",
+            task_id=task_id,
+        )
+        row_after = conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone()
+        result = {
+            "ok": True,
+            "dispatch_id": dispatch_id,
+            "state": self._serialize_dispatch_row(conn, row_after),
+        }
+        self._store_idempotency(conn, req_key, task_id, result)
+        return result
+
+    def _execute_real_workspace_dispatch(
+        self,
+        *,
+        dispatch_id: str,
+        req_key: str,
+        project: dict[str, Any],
+        task: dict[str, Any],
+        main_session_id: str,
+        plan_version: int,
+        goal: str,
+        mode: str,
+        pinned_agent_id: str | None,
+        avail_list: list[str],
+        profiles: dict[str, dict[str, Any]],
+        input_files: list[str] | None,
+        input_pointer: str | None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        executor = LiveAgentExecutor(self.db)
+
+        # ------------------------------------------------------------------
+        # 1. DIRECT SINGLE-AGENT MODE (Real Stdio Execution OR Honest Block)
+        # ------------------------------------------------------------------
+        if mode == "direct_agent":
+            target_id = pinned_agent_id or project.get("default_agent_id") or "codex"
+            p_row = profiles.get(target_id)
+            p_name = p_row["display_name"] if p_row else target_id
+            if target_id not in avail_list or not p_row:
+                with self.db.transaction() as conn:
+                    self._insert_blocked_dispatch_in_tx(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        project=project,
+                        task=task,
+                        main_session_id=main_session_id,
+                        plan_version=plan_version,
+                        goal=goal,
+                        mode=mode,
+                        pinned_agent_id=target_id,
+                        status="blocked_unavailable",
+                        provenance_status="blocked",
+                        progress_summary=f"{p_name} 当前未完成实连与隔离验证，无法在真实工作区返回回答。",
+                        headline=f"{p_name} 尚未实连，未返回虚拟回答",
+                        blocked_reason=(
+                            f"Agent '{target_id}' 当前探测状态为 '{p_row['probe_status'] if p_row else 'unknown'}'，"
+                            "未通过真实连接与只读隔离核验。系统禁止以离线复述充当真实模型答复。"
+                        ),
+                        step_key="direct_agent_unconnected",
+                        step_title=f"检查 {p_name} 真实连接状态",
+                        step_agent=target_id,
+                        extra_summary={"live_response": False},
+                    )
+                    return self._finalize_real_response(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        req_key=req_key,
+                        project_id=project["id"],
+                        task_id=task["id"],
+                        plan_version=plan_version,
+                        goal=goal,
+                    )
+
+            # Target agent IS server-verified -> execute real stdio turn and RETURN immediately!
+            receipt = executor.execute_stdio_turn(
+                project_id=project["id"],
+                task_id=task["id"],
+                session_id=main_session_id,
+                agent_id=target_id,
+                bound_role="author",
+                cwd=project["authorized_root"],
+                prompt=goal,
+                permission_decision="deny",
+            )
+            ok = receipt.ok and bool(receipt.answer_text)
+            with self.db.transaction() as conn:
+                summary = {
+                    "headline": f"{p_name} 已返回实时答复" if ok else f"{p_name} 执行失败",
+                    "answer": receipt.answer_text if ok else "",
+                    "conclusion": receipt.answer_text if ok else f"调用失败：{receipt.error or receipt.status}",
+                    "live_response": ok,
+                    "is_test_stub": receipt.is_test_stub,
+                    "run_id": receipt.run_id,
+                    "provider_session_ref": receipt.provider_session_ref,
+                    "provider_turn_ref": receipt.provider_turn_ref,
+                    "program_version": receipt.program_version,
+                    "output_sha256": receipt.output_sha256,
+                    "agents_invoked": [target_id],
+                    "independent_review_passed": False,
+                    "review_status": "单人直答（未经独立复核）",
+                    "limitations": [
+                        "单 Agent 直接答复，未经第二审核方独立复核。"
+                        + ("（当前后端连接的是受控协议测试桩，非线上商用模型）" if receipt.is_test_stub else "")
+                    ],
+                }
+                conn.execute(
+                    """
+                    INSERT INTO dispatches (
+                        id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                        lead_agent_id, pinned_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                        progress_summary, final_summary_json, dissent_json, unverified_json,
+                        subsession_opened_count, manual_relay_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', 'not_requested', ?, ?, '[]', '[]', 0, 0, ?, ?)
+                    """,
+                    (
+                        dispatch_id,
+                        project["id"],
+                        task["id"],
+                        main_session_id,
+                        plan_version,
+                        goal,
+                        mode,
+                        target_id,
+                        target_id,
+                        "completed" if ok else "failed",
+                        "live_stub_verified" if receipt.is_test_stub else "live_agent_response",
+                        "completed" if ok else "failed",
+                        f"{p_name} 实时会话返回完成（run_id={receipt.run_id}）。" if ok else f"{p_name} 执行异常：{receipt.error}",
+                        json.dumps(summary, ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="direct_live_turn",
+                    title=f"{p_name} 实时单人直答",
+                    step_kind="direct_answer",
+                    agent_profile_id=target_id,
+                    bound_role="author",
+                    run_id=receipt.run_id,
+                    output={
+                        "run_id": receipt.run_id,
+                        "answer": receipt.answer_text,
+                        "output_sha256": receipt.output_sha256,
+                        "is_test_stub": receipt.is_test_stub,
+                        "error": receipt.error,
+                    },
+                    status="completed" if ok else "failed",
+                )
+                return self._finalize_real_response(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    req_key=req_key,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    goal=goal,
+                )
+
+        # ------------------------------------------------------------------
+        # 2. UNAMBIGUOUS INPUT & SAMPLE TARGET RESOLUTION (Codex P0-1)
+        # ------------------------------------------------------------------
+        outcome, matched_cands, res_msg = self._resolve_input_target(
+            project["authorized_root"],
+            goal,
+            input_files=input_files,
+            input_pointer=input_pointer,
+        )
+
+        if outcome == "missing":
+            with self.db.transaction() as conn:
+                self._insert_blocked_dispatch_in_tx(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project=project,
+                    task=task,
+                    main_session_id=main_session_id,
+                    plan_version=plan_version,
+                    goal=goal,
+                    mode=mode,
+                    pinned_agent_id=pinned_agent_id,
+                    status="blocked_missing_input",
+                    provenance_status="blocked_missing_input",
+                    progress_summary="未匹配到可核验的项目输入样本，已阻断（不自动套用无关文件或内置示例）。",
+                    headline="缺少匹配的项目数据输入，无法生成核验结论",
+                    blocked_reason=res_msg,
+                    step_key="check_project_inputs",
+                    step_title="核查项目授权目录中的匹配输入",
+                    step_agent=None,
+                    extra_summary={
+                        "source_verified": False,
+                        "input_files_checked": [],
+                        "review_status": "缺少输入·未核验",
+                    },
+                )
+                return self._finalize_real_response(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    req_key=req_key,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    goal=goal,
+                )
+
+        if outcome == "ambiguous":
+            cand_payload = [
+                {
+                    "rel_path": c["rel_path"],
+                    "pointer": c["pointer"],
+                    "sample_key": c["sample_key"],
+                    "evidence_ref": c["evidence_ref"],
+                    "sha256": c["sha256"],
+                }
+                for c in matched_cands
+            ]
+            with self.db.transaction() as conn:
+                summary = {
+                    "headline": "检测到多个候选输入样本，请先确认具体文件与节点",
+                    "conclusion": res_msg,
+                    "candidate_inputs": cand_payload,
+                    "agents_invoked": [],
+                    "independent_review_passed": False,
+                    "review_status": "待确认输入目标",
+                    "limitations": ["在未确认具体文件与样本节点前，系统禁止默认选取排序第一份数据。"],
+                }
+                conn.execute(
+                    """
+                    INSERT INTO dispatches (
+                        id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                        lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                        progress_summary, final_summary_json, dissent_json, unverified_json,
+                        subsession_opened_count, manual_relay_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'awaiting_input_confirmation', 'awaiting_input_confirmation', 'awaiting_input_confirmation', 'unverified', 'blocked', ?, ?, '[]', ?, 0, 0, ?, ?)
+                    """,
+                    (
+                        dispatch_id,
+                        project["id"],
+                        task["id"],
+                        main_session_id,
+                        plan_version,
+                        goal,
+                        mode,
+                        "存在多个候选样本，请在下方点选要核验的具体文件或节点。",
+                        json.dumps(summary, ensure_ascii=False),
+                        json.dumps(["待确认具体输入样本"], ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="confirm_input_target",
+                    title="等待确认具体输入文件与样本节点",
+                    step_kind="input_confirmation",
+                    agent_profile_id=None,
+                    bound_role="human",
+                    output={"candidate_inputs": cand_payload},
+                    status="awaiting_decision",
+                )
+                return self._finalize_real_response(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    req_key=req_key,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    goal=goal,
+                )
+
+        # ------------------------------------------------------------------
+        # 3. STRICT INPUT VALIDATION & FAILURE-FIRST GATE (Codex P0-3)
+        # ------------------------------------------------------------------
+        cand = matched_cands[0]
+        rel_ref = cand["rel_path"]
+        pointer = cand["pointer"]
+        file_sha = cand["sha256"]
+        ev_ref = cand["evidence_ref"]
+        recomp, meta = self._validate_and_recompute_candidate(cand)
+
+        if not recomp.passed:
+            # FAILURE-FIRST: NEVER expose diagnostic arithmetic value as computed_value or in formal conclusion!
+            primary_err = recomp.failures[0] if recomp.failures else recomp.summary
+            with self.db.transaction() as conn:
+                summary = {
+                    "headline": f"输入核验未通过（{ev_ref}）：{primary_err}",
+                    "conclusion": (
+                        f"核验失败，未生成有效占有数估计（文件 {ev_ref}，SHA-256: {file_sha[:12]}…）。"
+                        f"失败原因：{recomp.summary}。请修正输入数据后重新提交。"
+                    ),
+                    "computed_value": None,
+                    "evidence_ref": ev_ref,
+                    "evidence_sha256": file_sha,
+                    "evidence_links": [{"label": f"{ev_ref} ({file_sha[:12]})", "evidence_ref": ev_ref}],
+                    "validation_failures": recomp.failures,
+                    "local_arithmetic_check": {
+                        "passed": False,
+                        "status": recomp.status,
+                        "failures": recomp.failures,
+                        "evidence_ref": ev_ref,
+                        "evidence_sha256": file_sha,
+                    },
+                    "diagnostic": {
+                        "unpaired_arithmetic_value": recomp.computed_value,
+                        "note": "该值仅作排错诊断参考，未通过前置口径/配对校验，严禁作为正式结果使用。",
+                        "remediation": "请核对两窗触发编号是否完全配对、总触发数一致且所有计数字段为精确整数，修改原文件后重新核验。",
+                    },
+                    "agents_invoked": [],
+                    "independent_review_passed": False,
+                    "review_status": "输入核验失败",
+                    "limitations": recomp.failures,
+                }
+                conn.execute(
+                    """
+                    INSERT INTO dispatches (
+                        id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                        lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                        progress_summary, final_summary_json, dissent_json, unverified_json,
+                        subsession_opened_count, manual_relay_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'failed', 'failed_validation', 'input_validation_failed', 'failed', 'blocked', ?, ?, ?, ?, 0, 0, ?, ?)
+                    """,
+                    (
+                        dispatch_id,
+                        project["id"],
+                        task["id"],
+                        main_session_id,
+                        plan_version,
+                        goal,
+                        mode,
+                        f"输入核验失败（{ev_ref}）：{primary_err}",
+                        json.dumps(summary, ensure_ascii=False),
+                        json.dumps(recomp.failures, ensure_ascii=False),
+                        json.dumps(recomp.failures, ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="local_input_validation",
+                    title=f"输入口径与配对校验失败：{ev_ref}",
+                    step_kind="inspect_counts",
+                    agent_profile_id=None,
+                    bound_role="system",
+                    authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
+                    output={
+                        "passed": False,
+                        "failures": recomp.failures,
+                        "summary": recomp.summary,
+                        "steps": recomp.independent_steps,
+                    },
+                    status="failed",
+                )
+                return self._finalize_real_response(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    req_key=req_key,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    goal=goal,
+                )
+
+        # Input passed local deterministic arithmetic validation!
+        local_check = {
+            "passed": True,
+            "computed_value": recomp.computed_value,
+            "evidence_ref": ev_ref,
+            "evidence_sha256": file_sha,
+            "n_triggers": meta["n_triggers"],
+            "n_on_total": meta["n_on_total"],
+            "n_off_total": meta["n_off_total"],
+            "p0_on": meta["p0_on"],
+            "p0_off": meta["p0_off"],
+        }
+
+        # ------------------------------------------------------------------
+        # 4. SERVER-VERIFIED REAL EXECUTION (0 / 1 / >=2 DISTINCT AGENTS)
+        # ------------------------------------------------------------------
         distinct_agents = list(dict.fromkeys(avail_list))
 
         if len(distinct_agents) == 0:
-            # 0 available real agents -> NEVER claim Neon/Codex executed! Local deterministic input check ONLY.
-            summary = {
-                "headline": "仅完成本地确定性输入计算（无已实连 Agent，待独立复核）",
-                "conclusion": (
-                    f"已读取本项目输入 {ev_ref}（SHA-256: {file_sha[:12]}…，N_on={n_on}, N_off={n_off}），"
-                    f"本地确定性计算值 μ_corr = {recomp.computed_value:.6f}。"
-                    "当前无已连接的真实 Agent 运行时，尚未执行作者与独立审核分工，不可视为已复核通过。"
-                    if recomp.computed_value is not None
-                    else f"本地确定性检查未通过：{recomp.summary}"
-                ),
-                "computed_value": recomp.computed_value,
-                "evidence_ref": ev_ref,
-                "evidence_sha256": file_sha,
-                "evidence_links": [{"label": f"{ev_ref} ({file_sha[:12]})", "evidence_ref": ev_ref}],
-                "agents_invoked": [],
-                "independent_review_passed": False,
-                "review_status": "未实连 Agent · 待复核",
-                "limitations": ["当前无已实连外部 Agent，仅完成本地确定性计算，不得替代独立复审或直接发布。"],
-            }
-            conn.execute(
-                """
-                INSERT INTO dispatches (
-                    id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
-                    lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
-                    progress_summary, final_summary_json, dissent_json, unverified_json,
-                    subsession_opened_count, manual_relay_count, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'blocked', 'verified_project_input', 'local_recompute_only', 'unverified', 'blocked', ?, ?, '[]', ?, 0, 0, ?, ?)
-                """,
-                (
-                    dispatch_id,
-                    project["id"],
-                    task["id"],
-                    main_session_id,
-                    plan_version,
-                    goal,
-                    mode,
-                    "当前无可用真实 Agent，仅记录本项目输入确定性计算，已阻断结案。",
-                    json.dumps(summary, ensure_ascii=False),
-                    json.dumps(["无已实连外部 Agent，缺少独立审核"], ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
-            self._insert_step(
-                conn,
-                dispatch_id=dispatch_id,
-                project_id=project["id"],
-                task_id=task["id"],
-                plan_version=plan_version,
-                step_key="local_input_recompute",
-                title=f"本地确定性读取项目文件：{rel_ref}",
-                step_kind="inspect_counts",
-                agent_profile_id=None,
-                bound_role="system",
-                authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
-                output={"computed_value": recomp.computed_value, "passed": recomp.passed, "summary": recomp.summary},
-                status="completed" if recomp.passed else "failed",
-            )
-            self._insert_step(
-                conn,
-                dispatch_id=dispatch_id,
-                project_id=project["id"],
-                task_id=task["id"],
-                plan_version=plan_version,
-                step_key="agents_unavailable",
-                title="等待已实连 Agent 运行时（当前可用数为 0）",
-                step_kind="independent_review",
-                depends_on=["local_input_recompute"],
-                agent_profile_id=None,
-                bound_role="reviewer",
-                output={"error": "no_available_agents", "agents_invoked": []},
-                status="blocked_unavailable",
-            )
-            return
+            # 0 verified live agents -> NEVER claim Neon/Codex ran! Keep local arithmetic check clearly separated.
+            with self.db.transaction() as conn:
+                summary = {
+                    "headline": f"仅完成本地确定性算术核验（{ev_ref}，无已实连 Agent，待独立复核）",
+                    "conclusion": (
+                        f"已读取本项目输入 {ev_ref}（SHA-256: {file_sha[:12]}…，N_on={meta['n_on_total']}, N_off={meta['n_off_total']}），"
+                        f"本地确定性算术值 μ_corr = {recomp.computed_value:.6f}。"
+                        "当前无已通过实连与隔离核验的外部 Agent，未执行作者与独立审核运行，不可标为已复核通过。"
+                    ),
+                    "computed_value": recomp.computed_value,
+                    "local_arithmetic_check": local_check,
+                    "evidence_ref": ev_ref,
+                    "evidence_sha256": file_sha,
+                    "evidence_links": [{"label": f"{ev_ref} ({file_sha[:12]})", "evidence_ref": ev_ref}],
+                    "agents_invoked": [],
+                    "independent_review_passed": False,
+                    "review_status": "未实连 Agent · 仅本地算术核验",
+                    "limitations": ["当前无已实连外部 Agent 运行回执，仅完成本地确定性计算，不得替代独立复审或直接发布。"],
+                }
+                conn.execute(
+                    """
+                    INSERT INTO dispatches (
+                        id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                        lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                        progress_summary, final_summary_json, dissent_json, unverified_json,
+                        subsession_opened_count, manual_relay_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'blocked', 'verified_project_input', 'local_recompute_only', 'unverified', 'blocked', ?, ?, '[]', ?, 0, 0, ?, ?)
+                    """,
+                    (
+                        dispatch_id,
+                        project["id"],
+                        task["id"],
+                        main_session_id,
+                        plan_version,
+                        goal,
+                        mode,
+                        f"已基于 {ev_ref} 完成本地算术核验；因无已实连 Agent，已阻断结案。",
+                        json.dumps(summary, ensure_ascii=False),
+                        json.dumps(["无已实连外部 Agent，缺少作者与独立审核运行回执"], ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="local_input_recompute",
+                    title=f"本地确定性算术核验：{ev_ref}",
+                    step_kind="inspect_counts",
+                    agent_profile_id=None,
+                    bound_role="system",
+                    authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
+                    output={"computed_value": recomp.computed_value, "passed": True, "summary": recomp.summary},
+                    status="completed",
+                )
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="agents_unavailable",
+                    title="等待已实连并完成隔离验证的 Agent（当前可用数为 0）",
+                    step_kind="independent_review",
+                    depends_on=["local_input_recompute"],
+                    agent_profile_id=None,
+                    bound_role="reviewer",
+                    output={"error": "no_verified_agents", "agents_invoked": []},
+                    status="blocked_unavailable",
+                )
+                return self._finalize_real_response(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    req_key=req_key,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    goal=goal,
+                )
 
         if len(distinct_agents) == 1:
-            # ONLY 1 agent available -> FORBID same agent serving as both author AND reviewer!
+            # 1 verified live agent -> execute REAL author run, NEVER self-review to pass!
             sole_agent = distinct_agents[0]
-            summary = {
-                "headline": f"已完成初算，但缺少独立审核方（禁止 {sole_agent} 自审通过）",
-                "conclusion": (
-                    f"已基于本项目输入 {ev_ref}（SHA-256: {file_sha[:12]}…）由 {sole_agent} 完成初算："
-                    f"μ_corr = {recomp.computed_value:.6f}（N_on={n_on}, N_off={n_off}）。"
-                    f"因当前仅有 1 个可用 Agent（{sole_agent}），系统禁止同一 Agent 兼任作者与审核者，结果处于“待独立复核”状态。"
-                    if recomp.computed_value is not None
-                    else f"输入校验未通过：{recomp.summary}"
-                ),
-                "computed_value": recomp.computed_value,
-                "evidence_ref": ev_ref,
-                "evidence_sha256": file_sha,
-                "evidence_links": [{"label": f"{ev_ref} ({file_sha[:12]})", "evidence_ref": ev_ref}],
-                "agents_invoked": [sole_agent],
-                "independent_review_passed": False,
-                "review_status": "待独立复核（缺少第二审核方）",
-                "limitations": [f"当前仅 {sole_agent} 可用，缺少独立审核会话与交叉复核，禁止标为审核通过。"],
-            }
-            conn.execute(
-                """
-                INSERT INTO dispatches (
-                    id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
-                    lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
-                    progress_summary, final_summary_json, dissent_json, unverified_json,
-                    subsession_opened_count, manual_relay_count, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_independent_review', 'verified_project_input', 'author_submitted', 'pending_independent_review', 'blocked', ?, ?, '[]', ?, 0, 0, ?, ?)
-                """,
-                (
-                    dispatch_id,
-                    project["id"],
-                    task["id"],
-                    main_session_id,
-                    plan_version,
-                    goal,
-                    mode,
-                    sole_agent,
-                    f"已完成 {sole_agent} 单方初算，因缺少独立审核方暂挂为“待独立复核”。",
-                    json.dumps(summary, ensure_ascii=False),
-                    json.dumps(["缺少独立第二审核方，未完成交叉复核"], ensure_ascii=False),
-                    now,
-                    now,
-                ),
+            author_sess = f"sess_author_{dispatch_id}"
+            author_prompt = json.dumps(
+                {
+                    "mira_task": "author_dual_window",
+                    "rel_path": rel_ref,
+                    "pointer": pointer,
+                    "evidence_sha256": file_sha,
+                    "round": 1,
+                    "goal": goal,
+                },
+                ensure_ascii=False,
             )
-            self._insert_step(
-                conn,
-                dispatch_id=dispatch_id,
+            a_receipt = executor.execute_stdio_turn(
                 project_id=project["id"],
                 task_id=task["id"],
-                plan_version=plan_version,
-                step_key="author_compute",
-                title=f"作者基于项目文件 {rel_ref} 计算结论",
-                step_kind="author_draft",
-                agent_profile_id=sole_agent,
+                session_id=author_sess,
+                agent_id=sole_agent,
                 bound_role="author",
-                authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
-                output={"computed_value": recomp.computed_value, "summary": recomp.summary},
-                status="completed" if recomp.passed else "failed",
+                cwd=project["authorized_root"],
+                prompt=author_prompt,
+                permission_decision="deny",
             )
-            self._insert_step(
-                conn,
-                dispatch_id=dispatch_id,
-                project_id=project["id"],
-                task_id=task["id"],
-                plan_version=plan_version,
-                step_key="independent_review_blocked",
-                title="独立审核挂起：禁止同一 Agent 兼任作者与审核者",
-                step_kind="independent_review",
-                depends_on=["author_compute"],
-                agent_profile_id=None,
-                bound_role="reviewer",
-                output={"summary": f"当前仅有 {sole_agent} 可用，必须接入独立第二 Agent 或人工复核。"},
-                status="blocked_unavailable",
-            )
-            return
+            author_ok = a_receipt.ok
+            with self.db.transaction() as conn:
+                summary = {
+                    "headline": (
+                        f"已完成 {sole_agent} 实跑初算，缺少独立审核方（禁止自审通过）"
+                        if author_ok
+                        else f"{sole_agent} 初算运行失败"
+                    ),
+                    "conclusion": (
+                        f"已由 {sole_agent}（run_id={a_receipt.run_id}）基于本项目输入 {ev_ref}（SHA-256: {file_sha[:12]}…）完成初算。"
+                        f"本地算术核验值 μ_corr = {recomp.computed_value:.6f}。"
+                        f"因当前仅有 1 个已实连 Agent，禁止同一 Agent 兼任作者与审核者，任务挂起为“待独立复核”。"
+                        if author_ok
+                        else f"作者运行失败：{a_receipt.error or a_receipt.status}"
+                    ),
+                    "computed_value": recomp.computed_value if author_ok else None,
+                    "local_arithmetic_check": local_check,
+                    "evidence_ref": ev_ref,
+                    "evidence_sha256": file_sha,
+                    "evidence_links": [{"label": f"{ev_ref} ({file_sha[:12]})", "evidence_ref": ev_ref}],
+                    "agents_invoked": [sole_agent],
+                    "author_run_id": a_receipt.run_id,
+                    "author_session_id": author_sess,
+                    "author_output": a_receipt.parsed_payload or a_receipt.answer_text,
+                    "reviewer_run_id": None,
+                    "is_test_stub": a_receipt.is_test_stub,
+                    "independent_review_passed": False,
+                    "review_status": "待独立复核（缺少第二审核方）" if author_ok else "作者运行失败",
+                    "limitations": [f"当前仅 {sole_agent} 已实连，缺少独立第二审核方运行回执，禁止标为审核通过。"],
+                }
+                conn.execute(
+                    """
+                    INSERT INTO dispatches (
+                        id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                        lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                        progress_summary, final_summary_json, dissent_json, unverified_json,
+                        subsession_opened_count, manual_relay_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'blocked', ?, ?, '[]', ?, 0, 0, ?, ?)
+                    """,
+                    (
+                        dispatch_id,
+                        project["id"],
+                        task["id"],
+                        main_session_id,
+                        plan_version,
+                        goal,
+                        mode,
+                        sole_agent,
+                        "pending_independent_review" if author_ok else "failed",
+                        "live_stub_verified" if a_receipt.is_test_stub else "verified_project_input",
+                        "author_submitted" if author_ok else "failed",
+                        "pending_independent_review" if author_ok else "failed",
+                        f"已完成 {sole_agent} 单方实跑初算（run_id={a_receipt.run_id}），待独立第二审核方复核。",
+                        json.dumps(summary, ensure_ascii=False),
+                        json.dumps(["缺少独立第二审核方，未完成交叉复核"], ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="author_compute",
+                    title=f"作者实跑初算：{ev_ref}",
+                    step_kind="author_draft",
+                    agent_profile_id=sole_agent,
+                    bound_role="author",
+                    run_id=a_receipt.run_id,
+                    authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
+                    output={
+                        "run_id": a_receipt.run_id,
+                        "output_sha256": a_receipt.output_sha256,
+                        "payload": a_receipt.parsed_payload,
+                        "text": a_receipt.answer_text,
+                    },
+                    status="completed" if author_ok else "failed",
+                )
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="independent_review_blocked",
+                    title="独立审核挂起：禁止同一 Agent 兼任作者与审核者",
+                    step_kind="independent_review",
+                    depends_on=["author_compute"],
+                    agent_profile_id=None,
+                    bound_role="reviewer",
+                    output={"summary": f"当前仅 {sole_agent} 可用，必须接入独立第二 Agent 实跑复核。"},
+                    status="blocked_unavailable",
+                )
+                return self._finalize_real_response(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    req_key=req_key,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    goal=goal,
+                )
 
-        # >= 2 DISTINCT agents: strictly distinct author_id != reviewer_id!
+        # >= 2 DISTINCT server-verified live agents: execute REAL independent Author -> Reviewer (-> Revision -> Re-review) chain!
         author_id = "antigravity" if "antigravity" in distinct_agents else distinct_agents[0]
         reviewer_id = next(a for a in distinct_agents if a != author_id)
         assert author_id != reviewer_id
 
-        passed_all = recomp.passed and recomp.computed_value is not None
+        author_sess = f"sess_author_{dispatch_id}"
+        reviewer_sess = f"sess_reviewer_{dispatch_id}"
+
+        def _run_author(round_num: int, feedback: str = "") -> LiveTurnReceipt:
+            prompt = json.dumps(
+                {
+                    "mira_task": "author_dual_window",
+                    "rel_path": rel_ref,
+                    "pointer": pointer,
+                    "evidence_sha256": file_sha,
+                    "round": round_num,
+                    "feedback": feedback,
+                    "goal": goal,
+                },
+                ensure_ascii=False,
+            )
+            return executor.execute_stdio_turn(
+                project_id=project["id"],
+                task_id=task["id"],
+                session_id=author_sess,
+                agent_id=author_id,
+                bound_role="author",
+                cwd=project["authorized_root"],
+                prompt=prompt,
+                permission_decision="deny",
+            )
+
+        def _run_reviewer(round_num: int, author_rec: LiveTurnReceipt) -> LiveTurnReceipt:
+            prompt = json.dumps(
+                {
+                    "mira_task": "review_dual_window",
+                    "rel_path": rel_ref,
+                    "pointer": pointer,
+                    "evidence_sha256": file_sha,
+                    "round": round_num,
+                    "author_output": author_rec.parsed_payload or {"raw_text": author_rec.answer_text},
+                },
+                ensure_ascii=False,
+            )
+            return executor.execute_stdio_turn(
+                project_id=project["id"],
+                task_id=task["id"],
+                session_id=reviewer_sess,
+                agent_id=reviewer_id,
+                bound_role="reviewer",
+                cwd=project["authorized_root"],
+                prompt=prompt,
+                permission_decision="deny",
+            )
+
+        def _check_review_pass(a_rec: LiveTurnReceipt, r_rec: LiveTurnReceipt) -> tuple[bool, str, str]:
+            if not a_rec.ok:
+                return False, "fail", f"作者运行未成功（status={a_rec.status}, error={a_rec.error}）"
+            if not r_rec.ok:
+                return False, "fail", f"审核者运行未成功（status={r_rec.status}, error={r_rec.error}）"
+            if a_rec.run_id == r_rec.run_id or a_rec.session_id == r_rec.session_id or a_rec.agent_id == r_rec.agent_id:
+                return False, "fail", "作者与审核者不满足独立运行与独立会话要求"
+            rp = r_rec.parsed_payload or {}
+            verdict = str(rp.get("verdict") or ("pass" if rp.get("passed") is True else "fail")).lower()
+            reason = str(rp.get("reason") or r_rec.answer_text or "审核未返回结构化通过凭据")
+            if rp.get("evidence_sha256") and rp.get("evidence_sha256") != file_sha:
+                return False, "fail", f"审核者读取文件哈希 {rp.get('evidence_sha256')[:12]} 与目标输入 {file_sha[:12]} 不一致"
+            if verdict == "pass" and rp.get("passed") is True:
+                r_val = rp.get("computed_value")
+                if r_val is None or not math.isclose(float(r_val), float(recomp.computed_value or 0.0), abs_tol=1e-5):
+                    return False, "fail", f"审核返回值 {r_val} 与本地确定性复算 {recomp.computed_value:.6f} 不一致"
+                return True, "pass", reason
+            return False, verdict, reason
+
+        step_records: list[dict[str, Any]] = []
+        a1 = _run_author(1)
+        step_records.append(
+            {
+                "step_key": "author_r1",
+                "title": f"作者（{author_id}）实跑提交初算：{ev_ref}",
+                "step_kind": "author_draft",
+                "agent_profile_id": author_id,
+                "bound_role": "author",
+                "run_id": a1.run_id,
+                "output": {"run_id": a1.run_id, "payload": a1.parsed_payload, "text": a1.answer_text, "output_sha256": a1.output_sha256},
+                "status": "completed" if a1.ok else "failed",
+            }
+        )
+
+        final_a = a1
+        final_r: LiveTurnReceipt | None = None
+        revision_trace = ""
+
+        if a1.ok:
+            r1 = _run_reviewer(1, a1)
+            final_r = r1
+            ok1, verdict1, reason1 = _check_review_pass(a1, r1)
+            step_records.append(
+                {
+                    "step_key": "reviewer_r1",
+                    "title": f"独立审核方（{reviewer_id}）第 1 轮复核",
+                    "step_kind": "independent_review",
+                    "depends_on": ["author_r1"],
+                    "agent_profile_id": reviewer_id,
+                    "bound_role": "reviewer",
+                    "run_id": r1.run_id,
+                    "output": {"run_id": r1.run_id, "passed": ok1, "verdict": verdict1, "reason": reason1, "payload": r1.parsed_payload},
+                    "status": "completed" if ok1 else ("rejected_revision" if verdict1 == "revise" else "failed"),
+                }
+            )
+            if not ok1 and verdict1 == "revise":
+                # Genuine round-2 revision loop executed through real stdio processes!
+                a2 = _run_author(2, feedback=reason1)
+                final_a = a2
+                step_records.append(
+                    {
+                        "step_key": "author_r2",
+                        "title": f"作者（{author_id}）按审核意见自动修订（第 2 轮）",
+                        "step_kind": "auto_revision",
+                        "depends_on": ["reviewer_r1"],
+                        "agent_profile_id": author_id,
+                        "bound_role": "author",
+                        "run_id": a2.run_id,
+                        "output": {"run_id": a2.run_id, "payload": a2.parsed_payload, "text": a2.answer_text},
+                        "status": "completed" if a2.ok else "failed",
+                    }
+                )
+                if a2.ok:
+                    r2 = _run_reviewer(2, a2)
+                    final_r = r2
+                    ok2, verdict2, reason2 = _check_review_pass(a2, r2)
+                    step_records.append(
+                        {
+                            "step_key": "reviewer_r2",
+                            "title": f"独立审核方（{reviewer_id}）第 2 轮复核",
+                            "step_kind": "independent_review",
+                            "depends_on": ["author_r2"],
+                            "agent_profile_id": reviewer_id,
+                            "bound_role": "reviewer",
+                            "run_id": r2.run_id,
+                            "output": {"run_id": r2.run_id, "passed": ok2, "verdict": verdict2, "reason": reason2, "payload": r2.parsed_payload},
+                            "status": "completed" if ok2 else "failed",
+                        }
+                    )
+                    passed_all, final_reason = ok2, reason2
+                    revision_trace = f"第 1 轮拦截：{reason1}；第 2 轮修订后复核结果：{reason2}"
+                else:
+                    passed_all, final_reason = False, f"第 2 轮作者修订运行失败：{a2.error or a2.status}"
+            else:
+                passed_all, final_reason = ok1, reason1
+        else:
+            passed_all, final_reason = False, f"作者运行失败：{a1.error or a1.status}"
+
+        any_stub = bool(final_a.is_test_stub or (final_r and final_r.is_test_stub))
         final_status = "completed" if passed_all else "failed"
         review_st = "independent_review_passed" if passed_all else "independent_review_failed"
+        prov_st = "live_stub_verified" if any_stub else "live_multi_agent_verified"
 
-        summary = {
-            "headline": f"项目输入独立复算{'通过' if passed_all else '未通过'}（{rel_ref}）",
-            "conclusion": (
-                f"已严格读取本项目文件 {ev_ref}（SHA-256: {file_sha[:12]}…，N_on={n_on}, N_off={n_off}），"
-                f"由 {author_id}（作者）提交并经 {reviewer_id}（独立复核）重新计算，得 μ_corr = {recomp.computed_value:.6f}。"
-                if passed_all
-                else f"项目文件 {ev_ref} 独立复算失败：{recomp.summary}"
-            ),
-            "formula_tex": r"\mu_{\mathrm{corr}}=-\ln(P_0^{\mathrm{on}}/P_0^{\mathrm{off}})",
-            "computed_value": recomp.computed_value,
-            "evidence_ref": ev_ref,
-            "evidence_sha256": file_sha,
-            "evidence_links": [{"label": f"{ev_ref} (SHA-256 {file_sha[:12]})", "evidence_ref": ev_ref}],
-            "agents_invoked": [author_id, reviewer_id],
-            "independent_review_passed": passed_all,
-            "review_status": "独立复算已通过" if passed_all else "独立复算未通过",
-            "limitations": ["仅验证当前项目文件对应样本的点估计，发布前仍需研究者显式确认。"],
-        }
-        conn.execute(
-            """
-            INSERT INTO dispatches (
-                id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
-                lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
-                progress_summary, final_summary_json, dissent_json, unverified_json,
-                subsession_opened_count, manual_relay_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified_project_input', ?, ?, 'pending_human_release', ?, ?, '[]', '[]', 0, 0, ?, ?)
-            """,
-            (
-                dispatch_id,
-                project["id"],
-                task["id"],
-                main_session_id,
-                plan_version,
-                goal,
-                mode,
-                author_id,
-                final_status,
-                "completed" if passed_all else "failed",
-                review_st,
-                f"已基于本项目输入 {rel_ref} 完成 {author_id} 初算与 {reviewer_id} 独立复核。",
-                json.dumps(summary, ensure_ascii=False),
-                now,
-                now,
-            ),
-        )
-        self._insert_step(
-            conn,
-            dispatch_id=dispatch_id,
-            project_id=project["id"],
-            task_id=task["id"],
-            plan_version=plan_version,
-            step_key="author_compute",
-            title=f"作者读取本项目文件 {rel_ref} 并提交结果",
-            step_kind="author_draft",
-            agent_profile_id=author_id,
-            bound_role="author",
-            authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
-            output={"computed_value": recomp.computed_value, "n_on_total": n_on, "n_off_total": n_off},
-            status="completed",
-        )
-        self._insert_step(
-            conn,
-            dispatch_id=dispatch_id,
-            project_id=project["id"],
-            task_id=task["id"],
-            plan_version=plan_version,
-            step_key="independent_review",
-            title=f"独立复核方重新计算 {rel_ref}",
-            step_kind="independent_review",
-            depends_on=["author_compute"],
-            agent_profile_id=reviewer_id,
-            bound_role="reviewer",
-            authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
-            output={"passed": recomp.passed, "computed_value": recomp.computed_value, "summary": recomp.summary},
-            status="completed" if passed_all else "failed",
-        )
+        with self.db.transaction() as conn:
+            summary = {
+                "headline": (
+                    f"项目输入独立复算通过（{ev_ref}）"
+                    if passed_all
+                    else f"独立复核未通过（{ev_ref}）：{final_reason}"
+                ),
+                "conclusion": (
+                    f"已严格读取本项目文件 {ev_ref}（SHA-256: {file_sha[:12]}…，N_on={meta['n_on_total']}, N_off={meta['n_off_total']}），"
+                    f"经 {author_id}（run_id={final_a.run_id}）与独立审核方 {reviewer_id}（run_id={final_r.run_id if final_r else 'none'}）各自独立实跑核验，得 μ_corr = {recomp.computed_value:.6f}。"
+                    if passed_all
+                    else f"项目文件 {ev_ref} 未通过独立复核，未签核发布。原因：{final_reason}"
+                ),
+                "formula_tex": r"\mu_{\mathrm{corr}}=-\ln(P_0^{\mathrm{on}}/P_0^{\mathrm{off}})" if passed_all else "",
+                "correction_trace": revision_trace,
+                "computed_value": recomp.computed_value if passed_all else None,
+                "local_arithmetic_check": local_check,
+                "evidence_ref": ev_ref,
+                "evidence_sha256": file_sha,
+                "evidence_links": [{"label": f"{ev_ref} (SHA-256 {file_sha[:12]})", "evidence_ref": ev_ref}],
+                "agents_invoked": [author_id, reviewer_id] if final_r else [author_id],
+                "author_run_id": final_a.run_id,
+                "author_session_id": author_sess,
+                "author_output": final_a.parsed_payload or final_a.answer_text,
+                "reviewer_run_id": final_r.run_id if final_r else None,
+                "reviewer_session_id": reviewer_sess if final_r else None,
+                "reviewer_output": (final_r.parsed_payload or final_r.answer_text) if final_r else None,
+                "is_test_stub": any_stub,
+                "independent_review_passed": passed_all,
+                "review_status": "独立复算已通过" if passed_all else "独立复核未通过",
+                "limitations": [
+                    "仅验证当前项目文件对应样本的点估计，发布前仍需研究者显式确认。"
+                    + ("（本次双端实跑由受控 stdio 协议桩执行，不代表外部商用模型实测）" if any_stub else "")
+                ],
+            }
+            conn.execute(
+                """
+                INSERT INTO dispatches (
+                    id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                    lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                    progress_summary, final_summary_json, dissent_json, unverified_json,
+                    subsession_opened_count, manual_relay_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, 0, ?, ?)
+                """,
+                (
+                    dispatch_id,
+                    project["id"],
+                    task["id"],
+                    main_session_id,
+                    plan_version,
+                    goal,
+                    mode,
+                    author_id,
+                    final_status,
+                    prov_st,
+                    "completed" if passed_all else "failed",
+                    review_st,
+                    "pending_human_release" if passed_all else "blocked",
+                    (
+                        f"已基于 {ev_ref} 完成 {author_id} 与 {reviewer_id} 双端独立实跑复核。"
+                        if passed_all
+                        else f"独立复核未通过（{ev_ref}）：{final_reason}"
+                    ),
+                    json.dumps(summary, ensure_ascii=False),
+                    json.dumps([] if passed_all else [final_reason], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            for st in step_records:
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key=st["step_key"],
+                    title=st["title"],
+                    step_kind=st["step_kind"],
+                    depends_on=st.get("depends_on"),
+                    agent_profile_id=st["agent_profile_id"],
+                    bound_role=st["bound_role"],
+                    run_id=st.get("run_id"),
+                    authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
+                    output=st["output"],
+                    status=st["status"],
+                )
+            return self._finalize_real_response(
+                conn,
+                dispatch_id=dispatch_id,
+                req_key=req_key,
+                project_id=project["id"],
+                task_id=task["id"],
+                plan_version=plan_version,
+                goal=goal,
+            )
 
     # ------------------------------------------------------------------
     # ISOLATED DEMO WORKSPACE DISPATCH (Synthetic Examples Only!)

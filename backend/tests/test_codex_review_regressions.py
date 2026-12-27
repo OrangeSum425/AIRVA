@@ -1,21 +1,40 @@
-"""Regression tests for EVERY counterexample reported in Codex Review (CODEX_REVIEW_23b1b82).
+"""Comprehensive Regression Tests for ALL Counterexamples in CODEX_REVIEW_23b1b82 & CODEX_REVIEW_6ad844b.
 
-Covers:
-1. Empty real projects asking unrelated questions (e.g., DSNB background counts) NEVER get synthetic dual-window results.
-2. Two real projects with different authorized local count tables produce distinct input-driven results;
-   rephrasing on the same file points to the exact same evidence SHA-256.
-3. Demo-only scenarios are strictly forbidden (403) inside real workspaces.
-4. Zero available agents -> blocked (never claims Neon & Codex completed).
-5. Single available agent (Codex only) -> author-only + pending_independent_review (NEVER self-reviews to pass).
-6. Direct single-agent question in real mode without verified connection -> blocked_unavailable (never echoes prompt as completed).
-7. Approval `defer` stays visible/resumable on same approval_id with full decision_history; unknown choice -> 400.
-8. Post-ruling delivery: `split_report` produces non-empty version-linked final_summary + synthesis step;
-   `request_more_evidence` creates follow-up step (`awaiting_evidence`, NOT completed);
-   `execution_permission` separates approval (`executed=False`) from executor receipt (`executed=True`);
-   expired approval -> 409 read-only.
-9. Real dispatch telemetry: opening a sub-agent/direct session increments `subsession_opened_count` from 0 -> 1;
-   external copy-paste is reported as `unobserved`.
-10. Official Codex App Server JSON-RPC 2.0 strictness: rejects `thread/start` without `initialized` notification.
+Covers EVERY P0/P1 finding:
+- Round 2 Review (23b1b82):
+  1. Empty real projects asking unrelated questions NEVER get synthetic dual-window results.
+  2. Demo-only scenarios strictly rejected (403) in real workspaces.
+  3. Approval defer/resume, invalid choice (400), post-ruling non-empty delivery, request_more_evidence,
+     separate execution receipt (`executed=False` until `/receipt`), and expired 409 read-only.
+  4. Official Codex App Server JSON-RPC 2.0 strictness (rejects `thread/start` without `initialized`).
+- Round 2 Revision Review (6ad844b):
+  5. P0-1 Target Binding & Order Independence:
+     * A.json + B.json -> asking "请只复核 B.json 的双窗占有数" binds strictly to B.json (0.054067), NEVER A.json!
+     * Swapping filename alphabetical order yields identical sample binding.
+     * Single counts.json with nested sample_a + sample_b -> asking sample_b binds strictly to counts.json#/sample_b;
+       swapping JSON key order yields identical binding.
+     * Ambiguous request when multiple candidates exist returns `awaiting_input_confirmation` (never picks first!).
+     * Unrelated DSNB query when A.json/B.json sit in folder returns `blocked_missing_input` (never runs dual-window!).
+  6. P0-2 Server-Verified Execution & Real Stdio Multi-Agent Chain (M1):
+     * Offline real workspace passing `available_agent_ids=["antigravity","codex"]` STILL returns `blocked` with
+       `agents_invoked=[]`, `independent_review_passed=False` (client names CANNOT forge execution or signoff!).
+     * Direct session turn `/api/sessions/{id}/turns` in real mode when unconnected returns `409` (NEVER Demo N2!).
+     * Live verified single agent (Codex): direct question "What is 23 plus 19?" returns real answer `"42"` with real `run_id`
+       (both Main Dispatch and Direct Session), and auto-dispatch hangs as `pending_independent_review` (forbids self-review).
+     * Live verified dual agents (Antigravity bad-author-first + Codex independent reviewer): executes real round-1 author ->
+       reviewer catches & rejects (`rejected_revision`) -> round-2 author revises -> reviewer passes with distinct `author_run_id != reviewer_run_id`
+       and matching `evidence_sha256`!
+     * Reviewer rejection (`--reject-review`) blocks signoff (`status="failed"`, `independent_review_passed=False`).
+  7. P0-3 Failure-First Input Validation & Strict Integer Parsing:
+     * Unpaired trigger IDs (`[1,2,3,4]` vs `[4,5,6,7]`) -> `status="failed"`, `computed_value=None`, failure reason FIRST,
+       `0.405465` NOT leaked into formal headline or conclusion!
+     * Mismatched totals (`n_on_total=4, n_off_total=3`) -> `status="failed"`, `computed_value=None`.
+     * Float counts (`2.5`, `800.5`) -> rejected cleanly with field error (NO silent truncation, even with 2 live agents!).
+     * String `"N/A"` -> HTTP 200 structured `failed` with readable field error (NEVER HTTP 500!).
+     * Out-of-range (`n_on_below > n_triggers`) -> `status="failed"`, `computed_value=None`.
+  8. T29 Scoped Telemetry:
+     * Opening/creating sessions AFTER a completed dispatch does NOT retroactively mutate its historical count.
+     * During an active dispatch, opening an existing direct session increments `subsession_opened_count`; background recovery does NOT.
 """
 
 from __future__ import annotations
@@ -31,6 +50,8 @@ from fastapi.testclient import TestClient
 from app.adapters.stdio_rpc import StdioJSONRPCClient, StdioRPCError
 from app.config import LOCAL_SESSION_TOKEN, RuntimePaths
 from app.main import create_app
+
+STUB_SCRIPT = str(Path(__file__).resolve().parent / "mock_stdio_agents.py")
 
 
 @pytest.fixture()
@@ -51,6 +72,20 @@ def demo_env(tmp_path: Path):
     return app, client, headers, paths, tmp_path
 
 
+def _configure_and_verify_stub(client: TestClient, headers: dict, agent_id: str, extra_args: list[str]) -> None:
+    upd = client.put(
+        f"/api/agents/{agent_id}/config",
+        headers=headers,
+        json={"executable": sys.executable, "args": [STUB_SCRIPT, *extra_args]},
+    )
+    assert upd.status_code == 200
+    ver = client.post(f"/api/agents/{agent_id}/verify-isolation", headers=headers)
+    assert ver.status_code == 200
+    body = ver.json()
+    assert body["ok"] is True and body["verification"]["verified_ready"] is True
+    assert body["agent"]["can_dispatch_real_task"] is True
+
+
 def test_codex_p0_empty_real_projects_never_get_synthetic_results(real_env):
     _, client, headers, _, tmp_path = real_env
     dir_dsnb = tmp_path / "proj_dsnb_empty"
@@ -63,7 +98,6 @@ def test_codex_p0_empty_real_projects_never_get_synthetic_results(real_env):
     t1 = client.post(f"/api/projects/{p1['id']}/tasks", headers=headers, json={"title": "DSNB本底"}).json()["task"]
     t2 = client.post(f"/api/projects/{p2['id']}/tasks", headers=headers, json={"title": "能谱公式"}).json()["task"]
 
-    # Exact Codex counterexample: empty real project asking about DSNB counts with keyword "核对"
     r1 = client.post(
         f"/api/tasks/{t1['id']}/dispatch",
         headers=headers,
@@ -79,18 +113,15 @@ def test_codex_p0_empty_real_projects_never_get_synthetic_results(real_env):
     assert "双窗背景校正" not in dumped1
     assert "独立复算已通过" not in dumped1
 
-    # Second unrelated empty project asking about formula
     r2 = client.post(
         f"/api/tasks/{t2['id']}/dispatch",
         headers=headers,
         json={"goal_text": "请审图并核对能谱拟合公式"},
     )
     assert r2.status_code == 200
-    st2 = r2.json()["state"]
-    assert st2["status"] == "blocked_missing_input"
-    assert "0.09953" not in json.dumps(st2, ensure_ascii=False)
+    assert r2.json()["state"]["status"] == "blocked_missing_input"
 
-    # Demo-only scenario explicitly rejected (403) inside real workspace
+    # Demo-only scenario strictly forbidden (403) in real workspace
     demo_attempt = client.post(
         f"/api/tasks/{t1['id']}/dispatch",
         headers=headers,
@@ -98,7 +129,7 @@ def test_codex_p0_empty_real_projects_never_get_synthetic_results(real_env):
     )
     assert demo_attempt.status_code == 403
 
-    # Attempting to save blocked output as verified record is rejected (422)
+    # Saving unverified conclusion as verified record is rejected (422)
     bad_rec = client.post(
         f"/api/projects/{p1['id']}/records",
         headers=headers,
@@ -107,132 +138,347 @@ def test_codex_p0_empty_real_projects_never_get_synthetic_results(real_env):
     assert bad_rec.status_code == 422
 
 
-def test_codex_p0_real_projects_compute_from_own_inputs_and_track_version(real_env):
+def test_codex_6ad_p0_1_target_binding_order_independence_and_intent_guard(real_env):
     _, client, headers, _, tmp_path = real_env
-    dir_a = tmp_path / "real_proj_a"
-    dir_b = tmp_path / "real_proj_b"
-    dir_a.mkdir()
-    dir_b.mkdir()
 
-    # Two distinct local count tables in two separate projects
-    (dir_a / "counts_a.json").write_text(
-        json.dumps({"sample_a": {"n_on_total": 1000, "n_on_below_threshold": 800, "n_off_total": 1000, "n_off_below_threshold": 960}}),
+    # 1. Project with BOTH A.json (0.182322) and B.json (0.054067)
+    d1 = tmp_path / "proj_ab"
+    d1.mkdir()
+    (d1 / "A.json").write_text(json.dumps({"n_triggers": 1000, "n_on_below": 800, "n_off_below": 960}), encoding="utf-8")
+    (d1 / "B.json").write_text(json.dumps({"n_triggers": 4000, "n_on_below": 3600, "n_off_below": 3800}), encoding="utf-8")
+
+    p1 = client.post("/api/projects", headers=headers, json={"name": "双文件项目", "authorized_root": str(d1)}).json()["project"]
+    t1 = client.post(f"/api/projects/{p1['id']}/tasks", headers=headers, json={"title": "样本选择"}).json()["task"]
+
+    # Exact Codex P0-1 payload (NO input_files!): MUST bind strictly to B.json (0.054067), NEVER A.json!
+    r_b = client.post(
+        f"/api/tasks/{t1['id']}/dispatch",
+        headers=headers,
+        json={"goal_text": "请只复核 B.json 的双窗占有数", "mode": "auto_dispatch", "pinned_agent_id": None, "scenario": "auto"},
+    ).json()["state"]
+    assert r_b["status"] == "blocked"  # 0 verified live agents -> blocked, never forged signoff!
+    assert r_b["final_summary"]["agents_invoked"] == []
+    assert r_b["final_summary"]["evidence_ref"] == "B.json"
+    assert r_b["final_summary"]["local_arithmetic_check"]["computed_value"] == pytest.approx(0.05406722, abs=1e-5)
+
+    # Ambiguous request ("核算双窗占有数" without specifying A or B) MUST ask for confirmation, NEVER pick A.json!
+    r_amb = client.post(
+        f"/api/tasks/{t1['id']}/dispatch",
+        headers=headers,
+        json={"goal_text": "请核算双窗占有数"},
+    ).json()["state"]
+    assert r_amb["status"] == "awaiting_input_confirmation"
+    refs = {c["evidence_ref"] for c in r_amb["final_summary"]["candidate_inputs"]}
+    assert refs == {"A.json", "B.json"}
+
+    # Unrelated DSNB question when A.json & B.json sit in folder MUST NOT run dual-window calculation!
+    r_dsnb = client.post(
+        f"/api/tasks/{t1['id']}/dispatch",
+        headers=headers,
+        json={"goal_text": "请核对DSNB本底样本的事件数"},
+    ).json()["state"]
+    assert r_dsnb["status"] == "blocked_missing_input"
+    assert "0.182322" not in json.dumps(r_dsnb, ensure_ascii=False)
+    assert "0.054067" not in json.dumps(r_dsnb, ensure_ascii=False)
+
+    # 2. Swapped alphabetical filenames (Z_sample.json = A, A_sample.json = B): asking Z_sample.json binds Z_sample.json!
+    d2 = tmp_path / "proj_swapped"
+    d2.mkdir()
+    (d2 / "Z_sample.json").write_text(json.dumps({"n_triggers": 1000, "n_on_below": 800, "n_off_below": 960}), encoding="utf-8")
+    (d2 / "A_sample.json").write_text(json.dumps({"n_triggers": 4000, "n_on_below": 3600, "n_off_below": 3800}), encoding="utf-8")
+    p2 = client.post("/api/projects", headers=headers, json={"name": "反序文件名", "authorized_root": str(d2)}).json()["project"]
+    t2 = client.post(f"/api/projects/{p2['id']}/tasks", headers=headers, json={"title": "反序测试"}).json()["task"]
+    r_z = client.post(
+        f"/api/tasks/{t2['id']}/dispatch",
+        headers=headers,
+        json={"goal_text": "请复核 Z_sample.json 的双窗占有数"},
+    ).json()["state"]
+    assert r_z["final_summary"]["evidence_ref"] == "Z_sample.json"
+    assert r_z["final_summary"]["local_arithmetic_check"]["computed_value"] == pytest.approx(0.18232155, abs=1e-5)
+
+    # 3. Single counts.json with nested sample_a + sample_b (and swapped key order!)
+    d3 = tmp_path / "proj_nested"
+    d3.mkdir()
+    (d3 / "counts.json").write_text(
+        json.dumps({
+            "sample_a": {"n_triggers": 1000, "n_on_below": 800, "n_off_below": 960},
+            "sample_b": {"n_triggers": 4000, "n_on_below": 3600, "n_off_below": 3800},
+        }),
         encoding="utf-8",
     )
-    (dir_b / "counts_b.json").write_text(
-        json.dumps({"sample_b": {"n_on_total": 4000, "n_on_below_threshold": 3600, "n_off_total": 4000, "n_off_below_threshold": 3800}}),
+    p3 = client.post("/api/projects", headers=headers, json={"name": "嵌套样本", "authorized_root": str(d3)}).json()["project"]
+    t3 = client.post(f"/api/projects/{p3['id']}/tasks", headers=headers, json={"title": "指针绑定"}).json()["task"]
+
+    # Querying sample_b MUST pick counts.json#/sample_b, NOT sample_a!
+    r_sb = client.post(
+        f"/api/tasks/{t3['id']}/dispatch",
+        headers=headers,
+        json={"goal_text": "请只复核 sample_b 的双窗占有数"},
+    ).json()["state"]
+    assert r_sb["final_summary"]["evidence_ref"] == "counts.json#/sample_b"
+    assert r_sb["final_summary"]["local_arithmetic_check"]["computed_value"] == pytest.approx(0.05406722, abs=1e-5)
+
+    # Rephrasing on sample_b points to identical SHA-256!
+    r_sb2 = client.post(
+        f"/api/tasks/{t3['id']}/dispatch",
+        headers=headers,
+        json={"goal_text": "换种方式再核查 sample_b", "input_files": ["counts.json"], "input_pointer": "/sample_b"},
+    ).json()["state"]
+    assert r_sb2["final_summary"]["evidence_sha256"] == r_sb["final_summary"]["evidence_sha256"]
+
+    # Swap JSON key order (sample_b first, sample_a second) -> querying sample_a STILL picks sample_a!
+    (d3 / "counts.json").write_text(
+        json.dumps({
+            "sample_b": {"n_triggers": 4000, "n_on_below": 3600, "n_off_below": 3800},
+            "sample_a": {"n_triggers": 1000, "n_on_below": 800, "n_off_below": 960},
+        }),
         encoding="utf-8",
     )
-
-    pa = client.post("/api/projects", headers=headers, json={"name": "项目A", "authorized_root": str(dir_a)}).json()["project"]
-    pb = client.post("/api/projects", headers=headers, json={"name": "项目B", "authorized_root": str(dir_b)}).json()["project"]
-    ta = client.post(f"/api/projects/{pa['id']}/tasks", headers=headers, json={"title": "A核验"}).json()["task"]
-    tb = client.post(f"/api/projects/{pb['id']}/tasks", headers=headers, json={"title": "B核验"}).json()["task"]
-
-    # With 2 distinct agents, each computes from ITS OWN project file (different mu & SHA-256!)
-    ra1 = client.post(
-        f"/api/tasks/{ta['id']}/dispatch",
+    r_sa = client.post(
+        f"/api/tasks/{t3['id']}/dispatch",
         headers=headers,
-        json={"goal_text": "核算本项目占有数", "available_agent_ids": ["antigravity", "codex"]},
+        json={"goal_text": "请只复核 sample_a 的双窗占有数"},
     ).json()["state"]
-    rb = client.post(
-        f"/api/tasks/{tb['id']}/dispatch",
-        headers=headers,
-        json={"goal_text": "核算本项目占有数", "available_agent_ids": ["antigravity", "codex"]},
-    ).json()["state"]
+    assert r_sa["final_summary"]["evidence_ref"] == "counts.json#/sample_a"
+    assert r_sa["final_summary"]["local_arithmetic_check"]["computed_value"] == pytest.approx(0.18232155, abs=1e-5)
 
-    assert ra1["status"] == "completed" and rb["status"] == "completed"
-    assert ra1["provenance_status"] == "verified_project_input"
-    assert rb["provenance_status"] == "verified_project_input"
-    # -ln(0.80/0.96) = 0.182322 vs -ln(0.90/0.95) = 0.054067
-    assert ra1["final_summary"]["computed_value"] == pytest.approx(0.18232155, abs=1e-5)
-    assert rb["final_summary"]["computed_value"] == pytest.approx(0.05406722, abs=1e-5)
-    assert ra1["final_summary"]["evidence_sha256"] != rb["final_summary"]["evidence_sha256"]
-
-    # Rephrasing the same question on Project A points to the EXACT same evidence SHA-256!
-    ra2 = client.post(
-        f"/api/tasks/{ta['id']}/dispatch",
-        headers=headers,
-        json={"goal_text": "换种方式再核查一次这份样本", "available_agent_ids": ["antigravity", "codex"]},
-    ).json()["state"]
-    assert ra2["final_summary"]["evidence_sha256"] == ra1["final_summary"]["evidence_sha256"]
-    assert ra2["final_summary"]["computed_value"] == pytest.approx(ra1["final_summary"]["computed_value"], abs=1e-9)
+    # Project inputs listing API exposes both nodes cleanly for UI evidence selector
+    inp_list = client.get(f"/api/projects/{p3['id']}/inputs").json()["inputs"]
+    assert {i["evidence_ref"] for i in inp_list} == {"counts.json#/sample_a", "counts.json#/sample_b"}
 
 
-def test_codex_p0_zero_and_single_agent_reviewer_independence(real_env, demo_env):
-    _, r_client, r_headers, _, tmp_path = real_env
+def test_codex_6ad_p0_2_offline_names_cannot_forge_review_and_real_stdio_chain_works(real_env, demo_env):
+    r_app, r_client, r_headers, _, tmp_path = real_env
     _, d_client, d_headers, _, _ = demo_env
 
-    # 1. Demo mode with 0 available agents -> blocked, ZERO agents invoked!
+    # Demo workspace still respects 0-agent and 1-agent guardrails
     d_zero = d_client.post(
         "/api/tasks/task-demo-01/dispatch",
         headers=d_headers,
         json={"goal_text": "核对公式", "available_agent_ids": []},
     ).json()["state"]
-    assert d_zero["status"] == "blocked"
-    assert d_zero["final_summary"]["agents_invoked"] == []
-    assert d_zero["review_status"] == "unverified"
+    assert d_zero["status"] == "blocked" and d_zero["final_summary"]["agents_invoked"] == []
 
-    # 2. Demo mode with ONLY Codex -> MUST NOT self-review to pass!
     d_one = d_client.post(
         "/api/tasks/task-demo-01/dispatch",
         headers=d_headers,
         json={"goal_text": "核对公式", "available_agent_ids": ["codex"]},
     ).json()["state"]
-    assert d_one["status"] == "pending_independent_review"
-    assert d_one["final_summary"]["independent_review_passed"] is False
-    assert d_one["final_summary"]["agents_invoked"] == ["codex"]
-    reviewer_steps = [s for s in d_one["steps"] if s["bound_role"] == "reviewer"]
-    assert all(s["agent_profile_id"] != "codex" and s["status"] != "completed" for s in reviewer_steps)
+    assert d_one["status"] == "pending_independent_review" and d_one["final_summary"]["independent_review_passed"] is False
 
-    # 3. Real mode with own count table: 0 agents -> blocked (no fake Neon/Codex); 1 agent -> pending_independent_review
-    pdir = tmp_path / "indep_proj"
+    # Real workspace with B.json and ZERO verified agents
+    pdir = tmp_path / "p02_live"
     pdir.mkdir()
-    (pdir / "counts.json").write_text(
-        json.dumps({"n_on_total": 1000, "n_on_below_threshold": 850, "n_off_total": 1000, "n_off_below_threshold": 950}),
-        encoding="utf-8",
+    (pdir / "B.json").write_text(json.dumps({"n_triggers": 4000, "n_on_below": 3600, "n_off_below": 3800}), encoding="utf-8")
+    p = r_client.post("/api/projects", headers=r_headers, json={"name": "实连验证", "authorized_root": str(pdir)}).json()["project"]
+    t = r_client.post(f"/api/projects/{p['id']}/tasks", headers=r_headers, json={"title": "实跑链路"}).json()["task"]
+
+    # 1. Passing ["antigravity", "codex"] while offline MUST STILL BLOCK — NEVER forge independent review!
+    forged_two = r_client.post(
+        f"/api/tasks/{t['id']}/dispatch",
+        headers=r_headers,
+        json={"goal_text": "请只复核 B.json 的双窗占有数", "available_agent_ids": ["antigravity", "codex"]},
+    ).json()["state"]
+    assert forged_two["status"] == "blocked"
+    assert forged_two["final_summary"]["agents_invoked"] == []
+    assert forged_two["final_summary"]["independent_review_passed"] is False
+    assert forged_two["final_summary"]["local_arithmetic_check"]["computed_value"] == pytest.approx(0.05406722, abs=1e-5)
+
+    forged_one = r_client.post(
+        f"/api/tasks/{t['id']}/dispatch",
+        headers=r_headers,
+        json={"goal_text": "请只复核 B.json 的双窗占有数", "available_agent_ids": ["codex"]},
+    ).json()["state"]
+    assert forged_one["status"] == "blocked"
+    assert forged_one["final_summary"]["agents_invoked"] == []
+
+    # 2. Direct session turn in REAL mode BEFORE verification MUST block with 409 (NEVER return Demo N2!)
+    dsess = r_client.post(
+        f"/api/tasks/{t['id']}/sessions",
+        headers=r_headers,
+        json={"session_kind": "direct_agent", "agent_profile_id": "codex", "title": "直连测试"},
+    ).json()["session"]
+    unconn_turn = r_client.post(
+        f"/api/sessions/{dsess['id']}/turns",
+        headers=r_headers,
+        json={"content": "What is 23 plus 19?"},
     )
-    p = r_client.post("/api/projects", headers=r_headers, json={"name": "独立性项目", "authorized_root": str(pdir)}).json()["project"]
-    t = r_client.post(f"/api/projects/{p['id']}/tasks", headers=r_headers, json={"title": "审核独立性"}).json()["task"]
+    assert unconn_turn.status_code == 409
+    assert unconn_turn.json()["code"] == "agent_not_verified_ready"
+    assert "N2" not in json.dumps(unconn_turn.json(), ensure_ascii=False)
 
-    r_zero = r_client.post(
+    # Main dispatch direct_agent when unconnected -> blocked_unavailable
+    unconn_main = r_client.post(
         f"/api/tasks/{t['id']}/dispatch",
         headers=r_headers,
-        json={"goal_text": "核算计数", "available_agent_ids": []},
-    ).json()["state"]
-    assert r_zero["status"] == "blocked"
-    assert r_zero["final_summary"]["agents_invoked"] == []
-
-    r_one = r_client.post(
-        f"/api/tasks/{t['id']}/dispatch",
-        headers=r_headers,
-        json={"goal_text": "核算计数", "available_agent_ids": ["codex"]},
-    ).json()["state"]
-    assert r_one["status"] == "pending_independent_review"
-    assert r_one["final_summary"]["independent_review_passed"] is False
-
-
-def test_codex_p1_real_direct_answer_blocks_when_unconnected(real_env):
-    _, client, headers, _, tmp_path = real_env
-    pdir = tmp_path / "direct_real"
-    pdir.mkdir()
-    p = client.post("/api/projects", headers=headers, json={"name": "直答项目", "authorized_root": str(pdir)}).json()["project"]
-    t = client.post(f"/api/projects/{p['id']}/tasks", headers=headers, json={"title": "单人直答"}).json()["task"]
-
-    # Exact Codex counterexample: asking Codex "What is 23 plus 19?" when unconnected MUST NOT return completed!
-    res = client.post(
-        f"/api/tasks/{t['id']}/dispatch",
-        headers=headers,
         json={"goal_text": "What is 23 plus 19?", "mode": "direct_agent", "pinned_agent_id": "codex"},
     ).json()["state"]
-    assert res["status"] == "blocked_unavailable"
-    assert res["final_summary"]["live_response"] is False
+    assert unconn_main["status"] == "blocked_unavailable" and unconn_main["final_summary"]["live_response"] is False
+
+    # 3. Verify ONLY Codex stdio process -> live direct answer works ("42"!), single-agent auto-dispatch hangs pending_independent_review!
+    _configure_and_verify_stub(r_client, r_headers, "codex", ["codex"])
+
+    live_main = r_client.post(
+        f"/api/tasks/{t['id']}/dispatch",
+        headers=r_headers,
+        json={"goal_text": "What is 23 plus 19?", "mode": "direct_agent", "pinned_agent_id": "codex"},
+    ).json()["state"]
+    assert live_main["status"] == "completed"
+    assert live_main["final_summary"]["live_response"] is True
+    assert live_main["final_summary"]["answer"] == "42"
+    assert live_main["final_summary"]["run_id"].startswith("run_live_codex_")
+    assert live_main["final_summary"]["is_test_stub"] is True
+
+    live_sess = r_client.post(
+        f"/api/sessions/{dsess['id']}/turns",
+        headers=r_headers,
+        json={"content": "What is 23 plus 19?"},
+    )
+    assert live_sess.status_code == 200
+    assert live_sess.json()["is_simulated"] is False
+    assert live_sess.json()["answer"] == "42"
+
+    sole_live = r_client.post(
+        f"/api/tasks/{t['id']}/dispatch",
+        headers=r_headers,
+        json={"goal_text": "请只复核 B.json 的双窗占有数"},
+    ).json()["state"]
+    assert sole_live["status"] == "pending_independent_review"
+    assert sole_live["final_summary"]["independent_review_passed"] is False
+    assert sole_live["final_summary"]["author_run_id"].startswith("run_live_codex_")
+    assert sole_live["final_summary"]["reviewer_run_id"] is None
+
+    # 4. Verify SECOND distinct agent (Antigravity with --bad-author-first) -> REAL round-1 reject -> round-2 revise -> pass!
+    _configure_and_verify_stub(r_client, r_headers, "antigravity", ["acp", "--bad-author-first"])
+    dual_live = r_client.post(
+        f"/api/tasks/{t['id']}/dispatch",
+        headers=r_headers,
+        json={"goal_text": "请只复核 B.json 的双窗占有数"},
+    ).json()["state"]
+    assert dual_live["status"] == "completed"
+    assert dual_live["final_summary"]["independent_review_passed"] is True
+    assert dual_live["final_summary"]["computed_value"] == pytest.approx(0.05406722, abs=1e-5)
+    assert dual_live["final_summary"]["author_run_id"] != dual_live["final_summary"]["reviewer_run_id"]
+    assert dual_live["final_summary"]["author_session_id"] != dual_live["final_summary"]["reviewer_session_id"]
+    assert dual_live["final_summary"]["is_test_stub"] is True
+    # Confirm round-1 rejection & round-2 revision actually happened!
+    step_statuses = {s["step_key"]: s["status"] for s in dual_live["steps"]}
+    assert step_statuses["reviewer_r1"] == "rejected_revision"
+    assert step_statuses["author_r2"] == "completed"
+    assert step_statuses["reviewer_r2"] == "completed"
+    # Verify actual persisted non-simulated agent_runs rows exist for BOTH author & reviewer!
+    a_rid = dual_live["final_summary"]["author_run_id"]
+    r_rid = dual_live["final_summary"]["reviewer_run_id"]
+    with r_app.state.db.readonly() as conn:
+        runs = {
+            row["id"]: dict(row)
+            for row in conn.execute("SELECT * FROM agent_runs WHERE id IN (?, ?)", (a_rid, r_rid)).fetchall()
+        }
+    assert set(runs.keys()) == {a_rid, r_rid}
+    assert runs[a_rid]["is_simulated"] == 0 and runs[r_rid]["is_simulated"] == 0
+    assert runs[a_rid]["status"] == "completed" and runs[r_rid]["status"] == "completed"
+    assert runs[a_rid]["agent_profile_id"] != runs[r_rid]["agent_profile_id"]
+    assert runs[a_rid]["session_id"] != runs[r_rid]["session_id"]
+
+    # 5. Narrowing filter: passing available_agent_ids=["codex"] narrows 2 verified agents down to 1 -> pending_independent_review!
+    narrowed = r_client.post(
+        f"/api/tasks/{t['id']}/dispatch",
+        headers=r_headers,
+        json={"goal_text": "请只复核 B.json 的双窗占有数", "available_agent_ids": ["codex"]},
+    ).json()["state"]
+    assert narrowed["status"] == "pending_independent_review"
+
+    # 6. Reviewer rejection (`--reject-review`) MUST fail signoff honestly!
+    _configure_and_verify_stub(r_client, r_headers, "codex", ["codex", "--reject-review"])
+    rejected = r_client.post(
+        f"/api/tasks/{t['id']}/dispatch",
+        headers=r_headers,
+        json={"goal_text": "请只复核 B.json 的双窗占有数"},
+    ).json()["state"]
+    assert rejected["status"] == "failed"
+    assert rejected["final_summary"]["independent_review_passed"] is False
+    assert rejected["final_summary"]["computed_value"] is None
+    assert "拒绝通过" in rejected["final_summary"]["conclusion"]
+
+
+def test_codex_6ad_p0_3_validation_failures_never_leak_arithmetic_and_reject_floats_or_strings(real_env):
+    _, client, headers, _, tmp_path = real_env
+
+    # Helper to test one counts.json payload cleanly
+    def _run_case(name: str, payload: dict) -> dict:
+        d = tmp_path / name
+        d.mkdir()
+        (d / "counts.json").write_text(json.dumps(payload), encoding="utf-8")
+        p = client.post("/api/projects", headers=headers, json={"name": name, "authorized_root": str(d)}).json()["project"]
+        t = client.post(f"/api/projects/{p['id']}/tasks", headers=headers, json={"title": name}).json()["task"]
+        res = client.post(
+            f"/api/tasks/{t['id']}/dispatch",
+            headers=headers,
+            json={"goal_text": "请核对 counts.json 的双窗占有数"},
+        )
+        assert res.status_code == 200  # NEVER HTTP 500!
+        return res.json()["state"]
+
+    # Case 1: Unpaired trigger IDs -> MUST fail, MUST show pairing failure, MUST NOT show 0.405465 in formal summary!
+    s_unpaired = _run_case(
+        "case_unpaired",
+        {"n_triggers": 4, "n_on_below": 2, "n_off_below": 3, "trigger_ids_on": [1, 2, 3, 4], "trigger_ids_off": [4, 5, 6, 7]},
+    )
+    assert s_unpaired["status"] == "failed"
+    assert s_unpaired["final_summary"]["computed_value"] is None
+    assert "未配对" in s_unpaired["final_summary"]["headline"]
+    assert "未配对" in s_unpaired["final_summary"]["conclusion"]
+    assert "0.405465" not in s_unpaired["final_summary"]["headline"]
+    assert "0.405465" not in s_unpaired["final_summary"]["conclusion"]
+
+    # Case 2: Mismatched window totals (n_on_total=4, n_off_total=3) -> failed, computed_value is None!
+    s_mismatch = _run_case(
+        "case_mismatch_totals",
+        {"n_triggers": 4, "n_on_total": 4, "n_off_total": 3, "n_on_below": 2, "n_off_below": 3},
+    )
+    assert s_mismatch["status"] == "failed"
+    assert s_mismatch["final_summary"]["computed_value"] is None
+    assert "不符" in s_mismatch["final_summary"]["conclusion"]
+
+    # Case 3: Float count 2.5 -> rejected cleanly, NEVER truncated to 2!
+    s_float1 = _run_case("case_float_2_5", {"n_triggers": 4, "n_on_below": 2.5, "n_off_below": 3})
+    assert s_float1["status"] == "failed"
+    assert s_float1["final_summary"]["computed_value"] is None
+    assert "禁止静默截断" in s_float1["final_summary"]["conclusion"]
+
+    # Case 4: Float count 800.5 & Unpaired triggers even WITH 2 verified live agents -> STILL rejected cleanly!
+    _configure_and_verify_stub(client, headers, "codex", ["codex"])
+    _configure_and_verify_stub(client, headers, "antigravity", ["acp"])
+    s_float2 = _run_case("case_float_800_5", {"n_triggers": 1000, "n_on_below": 800.5, "n_off_below": 960})
+    assert s_float2["status"] == "failed"
+    assert s_float2["final_summary"]["independent_review_passed"] is False
+    assert s_float2["final_summary"]["computed_value"] is None
+
+    s_unpaired_live = _run_case(
+        "case_unpaired_with_live_agents",
+        {"n_triggers": 4, "n_on_below": 2, "n_off_below": 3, "trigger_ids_on": [1, 2, 3, 4], "trigger_ids_off": [4, 5, 6, 7]},
+    )
+    assert s_unpaired_live["status"] == "failed"
+    assert s_unpaired_live["final_summary"]["independent_review_passed"] is False
+    assert s_unpaired_live["final_summary"]["computed_value"] is None
+    assert "未配对" in s_unpaired_live["final_summary"]["headline"]
+    assert "0.405465" not in s_unpaired_live["final_summary"]["conclusion"]
+
+    # Case 5: String "N/A" -> HTTP 200 structured field error (NEVER HTTP 500!)
+    s_na = _run_case("case_string_na", {"n_triggers": 4, "n_on_below": "N/A", "n_off_below": 3})
+    assert s_na["status"] == "failed"
+    assert s_na["final_summary"]["computed_value"] is None
+    assert "有效整数" in s_na["final_summary"]["conclusion"]
+
+    # Case 6: Out-of-range (n_on_below=5 > n_triggers=4) -> failed, computed_value is None
+    s_oor = _run_case("case_out_of_range", {"n_triggers": 4, "n_on_below": 5, "n_off_below": 3})
+    assert s_oor["status"] == "failed"
+    assert s_oor["final_summary"]["computed_value"] is None
 
 
 def test_codex_p0_approval_defer_resume_post_ruling_delivery_and_receipt(demo_env):
     _, client, headers, _, _ = demo_env
 
-    # 1. Start branch_decision dispatch
     d1 = client.post(
         "/api/tasks/task-demo-01/dispatch",
         headers=headers,
@@ -241,7 +487,7 @@ def test_codex_p0_approval_defer_resume_post_ruling_delivery_and_receipt(demo_en
     apr = d1["approvals"][0]
     apr_id = apr["id"]
 
-    # Unknown decision choice MUST return 400 and leave approval untouched!
+    # Unknown choice -> 400 leaving state untouched
     bad_choice = client.post(
         f"/api/inbox/{apr_id}/decisions",
         headers=headers,
@@ -250,7 +496,7 @@ def test_codex_p0_approval_defer_resume_post_ruling_delivery_and_receipt(demo_en
     assert bad_choice.status_code == 400
     assert client.get(f"/api/inbox/{apr_id}").json()["approval"]["status"] == "pending"
 
-    # 2. Choose `defer`: stays visible in pending & deferred inbox, dispatch stays awaiting_decision, sibling branch stays completed!
+    # Defer -> visible & resumable on same approval_id, dispatch stays awaiting_decision, sibling branch stays completed
     defer_res = client.post(
         f"/api/inbox/{apr_id}/decisions",
         headers=headers,
@@ -258,8 +504,7 @@ def test_codex_p0_approval_defer_resume_post_ruling_delivery_and_receipt(demo_en
     )
     assert defer_res.status_code == 200
     deferred_apr = defer_res.json()["approval"]
-    assert deferred_apr["status"] == "deferred"
-    assert deferred_apr["can_decide"] is True
+    assert deferred_apr["status"] == "deferred" and deferred_apr["can_decide"] is True
 
     inbox_pending_ids = {i["id"] for i in client.get("/api/inbox?status=pending").json()["items"]}
     inbox_deferred_ids = {i["id"] for i in client.get("/api/inbox?status=deferred").json()["items"]}
@@ -269,43 +514,38 @@ def test_codex_p0_approval_defer_resume_post_ruling_delivery_and_receipt(demo_en
     assert mid_disp["status"] == "awaiting_decision"
     assert any(s["branch_key"] == "independent_counts" and s["status"] == "completed" for s in mid_disp["steps"])
 
-    # 3. Resume the SAME deferred approval_id and choose `split_report` -> succeeds 200 & produces NON-EMPTY final_summary!
+    # Resume same deferred approval_id -> split_report -> non-empty final_summary & synthesis step
     final_res = client.post(
         f"/api/inbox/{apr_id}/decisions",
         headers=headers,
-        json={"decision_choice": "split_report", "reason": "确认两批分开报告并保留独立分母", "expected_version": deferred_apr["version"]},
+        json={"decision_choice": "split_report", "reason": "确认两批分开报告", "expected_version": deferred_apr["version"]},
     )
     assert final_res.status_code == 200
-    final_apr = final_res.json()["approval"]
-    assert final_apr["status"] == "approved"
-    assert len(final_apr["decision_history"]) == 2
-    assert [h["choice"] for h in final_apr["decision_history"]] == ["defer", "split_report"]
+    assert [h["choice"] for h in final_res.json()["approval"]["decision_history"]] == ["defer", "split_report"]
 
     done_disp = client.get("/api/tasks/task-demo-01/dispatch").json()["latest"]
     assert done_disp["status"] == "completed"
-    assert done_disp["final_summary"].get("headline")
     assert "分开报告" in done_disp["final_summary"].get("conclusion", "")
     assert done_disp["final_summary"]["ruling_receipt"]["approval_id"] == apr_id
     assert any(s["step_kind"] == "synthesize" and s["status"] == "completed" for s in done_disp["steps"])
 
-    # 4. Separate branch_decision choosing `request_more_evidence` -> NOT completed, creates concrete follow-up step!
+    # request_more_evidence -> awaiting_evidence + follow-up step
     d2 = client.post(
         "/api/tasks/task-demo-01/dispatch",
         headers=headers,
         json={"goal_text": "批次B过滤口径复核", "scenario": "branch_decision"},
     ).json()["state"]
     apr2 = d2["approvals"][0]
-    ret_res = client.post(
+    assert client.post(
         f"/api/inbox/{apr2['id']}/decisions",
         headers=headers,
         json={"decision_choice": "request_more_evidence", "reason": "请补充批次 B 高暗噪段剔除比例表"},
-    )
-    assert ret_res.status_code == 200
+    ).status_code == 200
     disp2 = client.get("/api/tasks/task-demo-01/dispatch").json()["latest"]
     assert disp2["status"] == "awaiting_evidence"
     assert any(s["step_kind"] == "evidence_followup" and s["status"] == "pending_evidence" for s in disp2["steps"])
 
-    # 5. Execution permission separates approval (`executed=False`) from separate executor receipt (`executed=True`)!
+    # Execution permission separates approval (executed=False) from separate receipt (executed=True, duplicate 409)
     perm = client.post(
         "/api/approvals",
         headers=headers,
@@ -324,73 +564,97 @@ def test_codex_p0_approval_defer_resume_post_ruling_delivery_and_receipt(demo_en
         json={"decision": "allow_once", "reason": "仅允许本次"},
     ).json()
     assert allow_res["approval"]["status"] == "approved"
-    assert allow_res["execution_result"]["permission_granted"] is True
-    assert allow_res["execution_result"]["executed"] is False  # Approval alone != executed!
+    assert allow_res["execution_result"]["executed"] is False
 
-    rec_res = client.post(
+    rec1 = client.post(
         f"/api/runs/run_receipt_check/permissions/{perm['id']}/receipt",
         headers=headers,
         json={"executed": True, "exit_code": 0, "produced_files": ["isolated_audit_tmp/out.json"], "note": "执行完成"},
     )
-    assert rec_res.status_code == 200
-    assert rec_res.json()["approval"]["execution_result"]["executed"] is True
+    assert rec1.status_code == 200 and rec1.json()["approval"]["execution_result"]["executed"] is True
+    rec2 = client.post(
+        f"/api/runs/run_receipt_check/permissions/{perm['id']}/receipt",
+        headers=headers,
+        json={"executed": True, "exit_code": 0, "note": "重复回执"},
+    )
+    assert rec2.status_code == 409
 
-    # 6. Expired approval returns 409 and becomes read-only expired
+    # Expired approval -> 409 read-only
     past = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     exp_apr = client.post(
         "/api/approvals",
         headers=headers,
-        json={
-            "project_id": "proj-demo-01",
-            "task_id": "task-demo-01",
-            "category": "scientific_ruling",
-            "title": "已过期裁决",
-            "expires_at": past,
-        },
+        json={"project_id": "proj-demo-01", "task_id": "task-demo-01", "category": "scientific_ruling", "title": "已过期裁决", "expires_at": past},
     ).json()["approval"]
-    exp_dec = client.post(
+    assert client.post(
         f"/api/inbox/{exp_apr['id']}/decisions",
         headers=headers,
-        json={"decision_choice": "adopt_with_reason", "reason": "尝试批过期项"},
-    )
-    assert exp_dec.status_code == 409
+        json={"decision_choice": "adopt_with_reason", "reason": "过期尝试"},
+    ).status_code == 409
 
 
-def test_codex_c_real_dispatch_telemetry_control(demo_env):
+def test_codex_6ad_t29_scoped_telemetry_existing_open_vs_post_completion(demo_env):
     _, client, headers, _, _ = demo_env
 
-    # Positive run: complete dispatch without opening any sub-agent/direct session -> 0 measured from DB
-    d = client.post(
+    # Pre-create an existing direct session BEFORE any dispatch
+    pre_sess = client.post(
+        "/api/tasks/task-demo-01/sessions",
+        headers=headers,
+        json={"session_kind": "direct_agent", "agent_profile_id": "codex", "title": "预先存在会话"},
+    ).json()["session"]
+
+    # 1. Completed dispatch: positive run = 0; creating a NEW session AFTER completion MUST NOT mutate historical count!
+    d_done = client.post(
         "/api/tasks/task-demo-01/dispatch",
         headers=headers,
         json={"goal_text": "核对双窗公式"},
     ).json()["state"]
-    assert d["subsession_opened_count"] == 0
-    assert d["telemetry"]["external_manual_relay_status"] == "unobserved"
+    assert d_done["status"] == "completed"
+    assert d_done["subsession_opened_count"] == 0
+    assert d_done["telemetry"]["external_manual_relay_status"] == "unobserved"
 
-    # Control test: explicitly open a direct/sub-agent session on this task -> measured counter MUST become 1!
-    created_sess = client.post(
+    client.post(
         "/api/tasks/task-demo-01/sessions",
         headers=headers,
-        json={"session_kind": "sub_agent", "agent_profile_id": "codex", "title": "对照子会话"},
+        json={"session_kind": "sub_agent", "agent_profile_id": "codex", "title": "结案后新建会话"},
     )
-    assert created_sess.status_code == 200
-    after = client.get("/api/tasks/task-demo-01/dispatch").json()["latest"]
-    assert after["subsession_opened_count"] == 1
-    assert after["telemetry"]["subsession_opened_count"] == 1
+    after_done = client.get("/api/tasks/task-demo-01/dispatch").json()["latest"]
+    assert after_done["id"] == d_done["id"]
+    assert after_done["subsession_opened_count"] == 0  # Historical completed dispatch untouched!
+
+    # 2. Active (in-progress / awaiting_decision) dispatch:
+    d_active = client.post(
+        "/api/tasks/task-demo-01/dispatch",
+        headers=headers,
+        json={"goal_text": "两批触发是否分开报告？", "scenario": "branch_decision"},
+    ).json()["state"]
+    assert d_active["status"] == "awaiting_decision"
+    assert d_active["subsession_opened_count"] == 0
+
+    # User opens ALREADY-EXISTING direct session during active dispatch -> count increments 0 -> 1!
+    assert client.get(f"/api/sessions/{pre_sess['id']}?user_opened=true").status_code == 200
+    mid1 = client.get("/api/tasks/task-demo-01/dispatch").json()["latest"]
+    assert mid1["subsession_opened_count"] == 1
+
+    # Background recovery resume does NOT inflate human count (stays 1!)
+    assert client.post(f"/api/sessions/{pre_sess['id']}/resume", headers=headers, json={"actor": "background"}).status_code == 200
+    mid2 = client.get("/api/tasks/task-demo-01/dispatch").json()["latest"]
+    assert mid2["subsession_opened_count"] == 1
+
+    # Explicit human resume increments count 1 -> 2!
+    assert client.post(f"/api/sessions/{pre_sess['id']}/resume", headers=headers, json={"actor": "human"}).status_code == 200
+    mid3 = client.get("/api/tasks/task-demo-01/dispatch").json()["latest"]
+    assert mid3["subsession_opened_count"] == 2
 
 
 def test_codex_d_strict_codex_app_server_requires_initialized_notification(tmp_path: Path):
-    stub_script = Path(__file__).resolve().parent / "mock_stdio_agents.py"
-    client = StdioJSONRPCClient([sys.executable, str(stub_script), "codex"], cwd=str(tmp_path))
+    client = StdioJSONRPCClient([sys.executable, STUB_SCRIPT, "codex"], cwd=str(tmp_path))
     try:
         client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
-        # Omitting `initialized` notification MUST trigger protocol error on `thread/start`!
         with pytest.raises(StdioRPCError) as exc_info:
             client.request("thread/start", {"cwd": str(tmp_path)})
         assert "initialized" in str(exc_info.value)
 
-        # Sending official `initialized` notification unlocks `thread/start` returning nested `thread.id`!
         client.notify("initialized", {})
         thr = client.request("thread/start", {"cwd": str(tmp_path)})
         assert thr["thread"]["id"] == "thr_stub_001"

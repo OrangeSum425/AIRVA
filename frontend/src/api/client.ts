@@ -6,6 +6,7 @@ import type {
   DispatchRecord,
   EventData,
   LegacyImportData,
+  ProjectInputCandidate,
   ProjectSummary,
   ProjectTaskItem,
   RecordImpactResponse,
@@ -251,8 +252,15 @@ export const api = {
     );
   },
 
-  getSession(sessionId: string) {
-    return request<SessionDetailResponse>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+  listProjectInputs(projectId: string) {
+    return request<{ project_id: string; inputs: ProjectInputCandidate[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/inputs`
+    );
+  },
+
+  getSession(sessionId: string, userOpened = false) {
+    const qs = userOpened ? '?user_opened=true' : '';
+    return request<SessionDetailResponse>(`/api/sessions/${encodeURIComponent(sessionId)}${qs}`);
   },
 
   saveSessionView(sessionId: string, view: Record<string, unknown>) {
@@ -326,6 +334,8 @@ export const api = {
       pinned_agent_id?: string | null;
       available_agent_ids?: string[];
       scenario?: string;
+      input_files?: string[];
+      input_pointer?: string | null;
       request_id?: string;
     }
   ) {

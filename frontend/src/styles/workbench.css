@@ -1654,7 +1654,7 @@ button {
 
 .anchor-pin-tag {
   position: absolute;
-  top: -26px;
+  top: 26px;
   left: 50%;
   transform: translateX(-50%);
   background: #141414;

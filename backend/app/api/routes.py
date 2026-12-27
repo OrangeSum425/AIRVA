@@ -122,7 +122,12 @@ class DispatchRequest(BaseModel):
     available_agent_ids: list[str] | None = None
     scenario: str = "auto"
     input_files: list[str] | None = None
+    input_pointer: str | None = None
     request_id: str | None = None
+
+
+class SessionResumeRequest(BaseModel):
+    actor: str = "human"  # 'human' | 'background'
 
 
 class TelemetryEventRequest(BaseModel):
@@ -452,10 +457,33 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
         except ActionError as exc:
             return _handle_action_error(exc)
 
+    @router.get("/projects/{project_id}/inputs")
+    def list_project_inputs(project_id: str):
+        a = active()
+        with a["db"].readonly() as conn:
+            proj = conn.execute("SELECT id, authorized_root FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+        cands, _ = a["dispatch"].list_project_input_candidates(proj["authorized_root"])
+        return {
+            "project_id": project_id,
+            "inputs": [
+                {
+                    "rel_path": c["rel_path"],
+                    "filename": c["filename"],
+                    "pointer": c["pointer"],
+                    "sample_key": c["sample_key"],
+                    "evidence_ref": c["evidence_ref"],
+                    "sha256": c["sha256"],
+                }
+                for c in cands
+            ],
+        }
+
     @router.get("/sessions/{session_id}")
-    def get_session(session_id: str):
+    def get_session(session_id: str, user_opened: bool = Query(default=False)):
         try:
-            return active()["projects"].get_session(session_id)
+            return active()["projects"].get_session(session_id, user_opened=user_opened)
         except ActionError as exc:
             return _handle_action_error(exc)
 
@@ -467,15 +495,24 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
             return _handle_action_error(exc)
 
     @router.post("/sessions/{session_id}/resume")
-    def resume_session(session_id: str):
+    def resume_session(session_id: str, body: SessionResumeRequest | None = None):
         try:
-            return active()["projects"].resume_session(session_id)
+            actor = body.actor if body else "human"
+            return active()["projects"].resume_session(session_id, actor=actor)
         except ActionError as exc:
             return _handle_action_error(exc)
 
     @router.post("/sessions/{session_id}/turns")
     def start_session_turn(session_id: str, body: SessionTurnRequest):
-        """Direct single-agent turn bound strictly to this session & project (T14, T18)."""
+        """Direct single-agent turn bound strictly to this session & project (T14, T18 & Codex §2 M1).
+
+        In REAL workspace mode: NEVER falls back to ReplayAdapter or Demo figure N2!
+        Requires a server-verified (`verified_ready` + `verified_isolation`) stdio runtime and runs
+        through the shared `LiveAgentExecutor`.
+        In DEMO workspace mode: allows explicit offline contract replay clearly labeled `is_simulated=1`.
+        """
+        from ..services.live_executor import LiveAgentExecutor
+
         a = active()
         try:
             detail = a["projects"].get_session(session_id)
@@ -491,6 +528,88 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
         if not content:
             raise HTTPException(status_code=400, detail="消息内容不能为空")
 
+        with a["db"].readonly() as conn:
+            proj = conn.execute("SELECT is_demo, authorized_root FROM projects WHERE id = ?", (sess["project_id"],)).fetchone()
+            prof = conn.execute("SELECT * FROM agent_profiles WHERE id = ?", (agent_id,)).fetchone()
+        is_demo_project = bool(proj and proj["is_demo"]) and a["mode"] == "demo"
+
+        if not is_demo_project:
+            # REAL WORKSPACE: shared LiveAgentExecutor — block honestly if not verified_ready!
+            if not prof or prof["probe_status"] != "verified_ready" or not bool(prof["verified_isolation"]) or bool(prof["is_simulated"]):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "ok": False,
+                        "code": "agent_not_verified_ready",
+                        "live_response": False,
+                        "is_simulated": False,
+                        "detail": (
+                            f"Agent '{agent_id}' 当前探测状态为 '{prof['probe_status'] if prof else 'unknown'}'，"
+                            "尚未完成真实连接与只读隔离核验。真实工作区禁止使用模拟回放或演示图件替代真实回答；"
+                            "如需离线演示，请切换到独立“离线示例空间”。"
+                        ),
+                    },
+                )
+
+            receipt = LiveAgentExecutor(a["db"]).execute_stdio_turn(
+                project_id=sess["project_id"],
+                task_id=sess["task_id"],
+                session_id=session_id,
+                agent_id=agent_id,
+                bound_role="author",
+                cwd=sess["actual_cwd"],
+                prompt=content,
+                model_id=body.model_id or sess["model_id"] or None,
+                reasoning_effort=body.reasoning_effort or sess["reasoning_effort"] or None,
+                permission_decision="deny",
+            )
+            now = utc_now_iso()
+            reply_status = "delivered" if receipt.ok else "error"
+            reply_text = receipt.answer_text if receipt.ok else f"实时执行失败：{receipt.error or receipt.status}"
+            with a["db"].transaction() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO chat_messages (
+                        id, task_id, agent_profile_id, session_id, run_id, sender,
+                        artifact_id, revision_id, content, model_id, reasoning_effort,
+                        attachments_json, outbound_scope_json, status, is_background_late, is_simulated, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, '{}', 'delivered', 0, 0, ?)
+                    """,
+                    (
+                        f"msg_{uuid.uuid4().hex[:10]}", sess["task_id"], agent_id, session_id, receipt.run_id,
+                        body.artifact_id, body.revision_id, content, receipt.model_id, receipt.reasoning_effort,
+                        json.dumps(sanitize_payload(body.attachments), ensure_ascii=False), now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO chat_messages (
+                        id, task_id, agent_profile_id, session_id, run_id, sender,
+                        artifact_id, revision_id, content, model_id, reasoning_effort,
+                        attachments_json, outbound_scope_json, status, is_background_late, is_simulated, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'agent', ?, ?, ?, ?, ?, '[]', '{}', ?, 0, 0, ?)
+                    """,
+                    (
+                        f"msg_{uuid.uuid4().hex[:10]}", sess["task_id"], agent_id, session_id, receipt.run_id,
+                        body.artifact_id, body.revision_id, reply_text, receipt.model_id, receipt.reasoning_effort,
+                        reply_status, utc_now_iso(),
+                    ),
+                )
+                conn.execute("UPDATE session_views SET draft_text = '', updated_at = ? WHERE session_id = ?", (now, session_id))
+
+            return {
+                "ok": receipt.ok,
+                "run_id": receipt.run_id,
+                "model_id": receipt.model_id,
+                "reasoning_effort": receipt.reasoning_effort,
+                "live_response": receipt.ok,
+                "is_simulated": False,
+                "is_test_stub": receipt.is_test_stub,
+                "answer": reply_text,
+                "session": a["projects"].get_session(session_id),
+            }
+
+        # DEMO WORKSPACE ONLY: explicit deterministic contract replay
         try:
             sim = a["registry"].simulate_contract_scenario(
                 task_id=sess["task_id"],
@@ -555,6 +674,7 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
             "run_id": sim["run_id"],
             "model_id": sim["model_id"],
             "reasoning_effort": sim["reasoning_effort"],
+            "is_simulated": True,
             "session": a["projects"].get_session(session_id),
         }
 
@@ -599,6 +719,7 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
                 available_agent_ids=body.available_agent_ids,
                 scenario=body.scenario,
                 input_files=body.input_files,
+                input_pointer=body.input_pointer,
                 idempotency_key=body.request_id,
             )
         except ActionError as exc:
@@ -793,12 +914,25 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/agents/{agent_id}/probe")
-    def probe_agent(agent_id: str) -> dict[str, Any]:
+    def probe_agent(agent_id: str, verify_isolation: bool = Query(default=False)) -> dict[str, Any]:
         try:
-            res = active()["registry"].probe_agent(agent_id)
+            res = active()["registry"].probe_agent(agent_id, verify_isolation=verify_isolation)
             return {"ok": True, "agent": res}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/agents/{agent_id}/verify-isolation")
+    def verify_agent_isolation(agent_id: str) -> dict[str, Any]:
+        from ..services.live_executor import LiveAgentExecutor
+
+        try:
+            res = LiveAgentExecutor(active()["db"]).verify_agent_isolation(agent_id)
+            agents = {x["id"]: x for x in active()["registry"].list_agents()}
+            return {"ok": bool(res.get("ok")), "verification": res, "agent": agents.get(agent_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/agents/{agent_id}/simulate")
     def simulate_agent(agent_id: str, body: AgentSimulateRequest) -> dict[str, Any]:

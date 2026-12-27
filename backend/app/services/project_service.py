@@ -530,30 +530,17 @@ class ProjectService:
             """,
             (sid, project["id"], task_id, "main" if session_kind == "main_dispatch" else "direct", now),
         )
-        # Real measured telemetry (Codex Review C): opening a sub-agent or direct session while a dispatch exists increments subsession_opened!
+        # Scoped T29 telemetry (Codex Review §2): ONLY bind to an ACTIVE (non-terminal) dispatch!
+        # Creating a session AFTER a historical dispatch already completed MUST NOT retroactively alter its acceptance count.
         if session_kind in ("sub_agent", "direct_agent"):
-            latest_disp = conn.execute(
-                "SELECT id FROM dispatches WHERE task_id = ? ORDER BY plan_version DESC LIMIT 1",
-                (task_id,),
-            ).fetchone()
-            if latest_disp:
-                record_dispatch_telemetry(
-                    conn,
-                    latest_disp["id"],
-                    task_id,
-                    "subsession_opened",
-                    session_id=sid,
-                    actor="human",
-                    detail=f"session_kind={session_kind},agent={agent_profile_id}",
-                )
-                cnt = conn.execute(
-                    "SELECT COUNT(*) AS c FROM dispatch_telemetry_events WHERE dispatch_id = ? AND event_kind = 'subsession_opened'",
-                    (latest_disp["id"],),
-                ).fetchone()["c"]
-                conn.execute(
-                    "UPDATE dispatches SET subsession_opened_count = ? WHERE id = ?",
-                    (int(cnt), latest_disp["id"]),
-                )
+            self._record_active_dispatch_subsession_in_tx(
+                conn,
+                task_id=task_id,
+                session_id=sid,
+                event_kind="subsession_opened",
+                actor="human",
+                detail=f"action=create,session_kind={session_kind},agent={agent_profile_id}",
+            )
         return {
             "id": sid,
             "project_id": project["id"],
@@ -592,7 +579,62 @@ class ProjectService:
                 resume_capability=resume_capability,
             )
 
-    def get_session(self, session_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _record_active_dispatch_subsession_in_tx(
+        conn: sqlite3.Connection,
+        *,
+        task_id: str,
+        session_id: str,
+        event_kind: str,
+        actor: str = "human",
+        detail: str = "",
+    ) -> str | None:
+        """Record sub-session interaction strictly on an active (non-terminal) dispatch."""
+        active_disp = conn.execute(
+            """
+            SELECT id FROM dispatches
+            WHERE task_id = ?
+              AND status IN ('running', 'awaiting_decision', 'awaiting_evidence', 'pending_independent_review', 'awaiting_input_confirmation')
+            ORDER BY plan_version DESC LIMIT 1
+            """,
+            (task_id,),
+        ).fetchone()
+        if not active_disp:
+            return None
+        did = active_disp["id"]
+        record_dispatch_telemetry(
+            conn,
+            did,
+            task_id,
+            event_kind,
+            session_id=session_id,
+            actor=actor,
+            detail=detail,
+        )
+        if event_kind == "subsession_opened":
+            cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM dispatch_telemetry_events WHERE dispatch_id = ? AND event_kind = 'subsession_opened'",
+                (did,),
+            ).fetchone()["c"]
+            conn.execute(
+                "UPDATE dispatches SET subsession_opened_count = ? WHERE id = ?",
+                (int(cnt), did),
+            )
+        return did
+
+    def get_session(self, session_id: str, *, user_opened: bool = False) -> dict[str, Any]:
+        if user_opened:
+            with self.db.transaction() as conn:
+                s_chk = conn.execute("SELECT task_id, session_kind, agent_profile_id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+                if s_chk and s_chk["session_kind"] in ("sub_agent", "direct_agent"):
+                    self._record_active_dispatch_subsession_in_tx(
+                        conn,
+                        task_id=s_chk["task_id"],
+                        session_id=session_id,
+                        event_kind="subsession_opened",
+                        actor="human",
+                        detail=f"action=open_existing,agent={s_chk['agent_profile_id']}",
+                    )
         with self.db.readonly() as conn:
             s = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
             if not s:
@@ -719,8 +761,11 @@ class ProjectService:
                 "updated_at": now,
             }
 
-    def resume_session(self, session_id: str) -> dict[str, Any]:
-        """Explicit resume handler distinguishing live_resume / history_only / manual_handoff (T19)."""
+    def resume_session(self, session_id: str, *, actor: str = "human") -> dict[str, Any]:
+        """Explicit resume handler distinguishing live_resume / history_only / manual_handoff (T19).
+
+        Records user-initiated open vs background recovery separately on any active dispatch (T29).
+        """
         detail = self.get_session(session_id)
         sess = detail["session"]
         if not sess["binding_valid"]:
@@ -729,6 +774,17 @@ class ProjectService:
                 "项目目录或会话绑定已变更，已停用原线程续接并保留本地记录，防止跨目录串用上下文。",
                 code="session_binding_conflict",
             )
+        if sess["session_kind"] in ("sub_agent", "direct_agent"):
+            ev_kind = "background_session_resumed" if actor == "background" else "subsession_opened"
+            with self.db.transaction() as conn:
+                self._record_active_dispatch_subsession_in_tx(
+                    conn,
+                    task_id=sess["task_id"],
+                    session_id=session_id,
+                    event_kind=ev_kind,
+                    actor=actor,
+                    detail=f"action=resume,mode={sess['resume_capability']},actor={actor}",
+                )
         cap = sess["resume_capability"]
         if cap == "live_resume":
             return {

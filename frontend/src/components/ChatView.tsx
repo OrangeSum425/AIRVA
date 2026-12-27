@@ -75,13 +75,13 @@ export function ChatView({
     }
   }, [task.id, task.sessions.length]);
 
-  const loadSession = async (sid: string) => {
+  const loadSession = async (sid: string, userOpened = false) => {
     if (!sid) {
       setSessionDetail(null);
       return;
     }
     try {
-      const detail = await api.getSession(sid);
+      const detail = await api.getSession(sid, userOpened);
       setSessionDetail(detail);
       setDraft(detail.view?.draft_text || '');
       setResumeBanner(null);
@@ -91,7 +91,7 @@ export function ChatView({
   };
 
   useEffect(() => {
-    void loadSession(selectedSessionId);
+    void loadSession(selectedSessionId, Boolean(selectedSessionId));
   }, [selectedSessionId]);
 
   const saveDraftView = (text: string) => {

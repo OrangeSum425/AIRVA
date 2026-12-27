@@ -9,8 +9,31 @@ and -ln(P0_on/P0_off) remain unchanged).
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any
+
+
+def parse_strict_count_int(raw: Any, field_name: str) -> tuple[int | None, str | None]:
+    """Validate that a count field is an exact integer.
+
+    Strictly rejects booleans, floats (e.g. 2.5, 800.5 — NEVER silently truncates!),
+    and non-integer strings (e.g. 'N/A', '2.5').
+    """
+    if raw is None:
+        return None, f"{field_name} 缺失"
+    if isinstance(raw, bool):
+        return None, f"{field_name} 必须为精确整数（收到布尔值 {raw}）"
+    if isinstance(raw, int):
+        return raw, None
+    if isinstance(raw, float):
+        return None, f"{field_name} 必须为精确整数，禁止静默截断小数（收到 {raw}）"
+    if isinstance(raw, str):
+        s = raw.strip()
+        if re.fullmatch(r"-?\d+", s):
+            return int(s), None
+        return None, f"{field_name} 必须为有效整数（收到非法值 {raw!r}）"
+    return None, f"{field_name} 必须为精确整数（收到非法类型 {type(raw).__name__}）"
 
 
 @dataclass
@@ -117,12 +140,19 @@ def recompute_dual_window_occupancy(
             summary=msg,
         )
 
-    try:
-        n_triggers_i = int(n_triggers)
-        n_on_below_i = int(n_on_below)
-        n_off_below_i = int(n_off_below)
-    except (TypeError, ValueError):
-        msg = "证据计数字段必须为有效整数"
+    field_errors: list[str] = []
+    n_triggers_i, err_t = parse_strict_count_int(n_triggers, "n_triggers（总触发数）")
+    if err_t:
+        field_errors.append(err_t)
+    n_on_below_i, err_on = parse_strict_count_int(n_on_below, "n_on_below（观测窗未过阈计数）")
+    if err_on:
+        field_errors.append(err_on)
+    n_off_below_i, err_off = parse_strict_count_int(n_off_below, "n_off_below（参考窗未过阈计数）")
+    if err_off:
+        field_errors.append(err_off)
+
+    if field_errors or n_triggers_i is None or n_on_below_i is None or n_off_below_i is None:
+        msg = "；".join(field_errors) or "证据计数字段必须为精确整数"
         return RecomputationResult(
             passed=False,
             status="fail",
@@ -130,7 +160,7 @@ def recompute_dual_window_occupancy(
             evidence_ref=evidence_ref,
             expected_value=expected,
             atol=atol,
-            failures=[msg],
+            failures=field_errors or [msg],
             summary=msg,
         )
 
@@ -152,13 +182,17 @@ def recompute_dual_window_occupancy(
     trig_off = ev.get("trigger_ids_off")
     if trig_on is not None or trig_off is not None:
         if not isinstance(trig_on, list) or not isinstance(trig_off, list):
-            failures.append("两窗触发编号清单格式错误")
+            err_msg = "两窗触发编号清单格式错误"
+            failures.append(err_msg)
+            steps.append({"step": "trigger_pairing", "label": "核对双窗触发配对", "detail": err_msg, "ok": False})
         elif len(trig_on) != n_triggers_i or len(trig_off) != n_triggers_i:
-            failures.append(
-                f"触发清单长度（on={len(trig_on)}, off={len(trig_off)}）与 n_triggers={n_triggers_i} 不符"
-            )
+            err_msg = f"触发清单长度（on={len(trig_on)}, off={len(trig_off)}）与 n_triggers={n_triggers_i} 不符"
+            failures.append(err_msg)
+            steps.append({"step": "trigger_pairing", "label": "核对双窗触发配对", "detail": err_msg, "ok": False})
         elif trig_on != trig_off:
-            failures.append("观测窗与参考窗未配对同一批触发编号清单")
+            err_msg = "观测窗与参考窗未配对同一批触发编号清单"
+            failures.append(err_msg)
+            steps.append({"step": "trigger_pairing", "label": "核对双窗触发配对", "detail": err_msg, "ok": False})
         else:
             steps.append(
                 {
@@ -248,14 +282,18 @@ def recompute_dual_window_occupancy(
     rep_p0_off = reported.get("p0_off")
 
     denom_mismatch = False
-    if rep_n_on is None or int(rep_n_on) != n_triggers_i:
+    rep_n_on_i, err_rep_on = parse_strict_count_int(rep_n_on, "报告观测窗总触发数 n_on_total")
+    rep_n_off_i, err_rep_off = parse_strict_count_int(rep_n_off, "报告参考窗总触发数 n_off_total")
+    if err_rep_on or rep_n_on_i != n_triggers_i:
         denom_mismatch = True
-        failures.append(f"报告分母 {rep_n_on} 与证据 {n_triggers_i} 不符（观测窗 n_on_total）")
-    if rep_n_off is None or int(rep_n_off) != n_triggers_i:
+        failures.append(err_rep_on or f"报告分母 {rep_n_on} 与证据 {n_triggers_i} 不符（观测窗 n_on_total）")
+    if err_rep_off or rep_n_off_i != n_triggers_i:
         denom_mismatch = True
-        if rep_n_off != rep_n_on:
+        if err_rep_off:
+            failures.append(err_rep_off)
+        elif rep_n_off != rep_n_on:
             failures.append(f"报告分母 {rep_n_off} 与证据 {n_triggers_i} 不符（参考窗 n_off_total）")
-        elif rep_n_on is not None:
+        elif rep_n_on is not None and not err_rep_on:
             # Make sure exact canonical message appears cleanly once for identical wrong denominators
             failures[-1] = f"报告分母 {rep_n_on} 与证据 {n_triggers_i} 不符（观测窗与参考窗总触发数均不一致）"
 

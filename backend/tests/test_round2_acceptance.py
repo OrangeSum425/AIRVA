@@ -84,7 +84,15 @@ def test_t12_multi_project_same_names_and_per_session_views(real_env):
 
 
 def test_t13_t14_background_approval_and_single_run_cancel(real_env):
+    import sys
+
     _, client, headers, _, tmp_path = real_env
+    stub = str(Path(__file__).resolve().parent / "mock_stdio_agents.py")
+    # Configure & verify real stdio runtime for codex before executing real-workspace direct turns
+    client.put("/api/agents/codex/config", headers=headers, json={"executable": sys.executable, "args": [stub, "codex"]})
+    ver = client.post("/api/agents/codex/verify-isolation", headers=headers).json()
+    assert ver["ok"] is True and ver["verification"]["verified_ready"] is True
+
     da, db = tmp_path / "pa", tmp_path / "pb"
     da.mkdir()
     db.mkdir()
@@ -93,10 +101,11 @@ def test_t13_t14_background_approval_and_single_run_cancel(real_env):
     ta = client.post(f"/api/projects/{pa['id']}/tasks", headers=headers, json={"title": "任务A", "session_kind": "direct_agent", "agent_profile_id": "codex"}).json()
     tb = client.post(f"/api/projects/{pb['id']}/tasks", headers=headers, json={"title": "任务B", "session_kind": "direct_agent", "agent_profile_id": "codex"}).json()
 
-    # Run independent turns on same provider 'codex' in both projects
+    # Run independent real stdio turns on same provider 'codex' in both projects
     turn_a = client.post(f"/api/sessions/{ta['session']['id']}/turns", headers=headers, json={"content": "分析A"}).json()
     turn_b = client.post(f"/api/sessions/{tb['session']['id']}/turns", headers=headers, json={"content": "分析B"}).json()
     assert turn_a["run_id"] != turn_b["run_id"]
+    assert turn_a["is_simulated"] is False and turn_b["is_simulated"] is False
 
     # Create execution permission approval for A
     apr = client.post(

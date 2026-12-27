@@ -123,7 +123,11 @@ class AgentRegistry:
             "probe_status": row["probe_status"],
             "probe_version": row["probe_version"],
             "probe_message": row["probe_message"],
-            "can_dispatch_real_task": False,  # M0 enforces no real unverified dispatch
+            "can_dispatch_real_task": bool(
+                row["probe_status"] == "verified_ready"
+                and bool(row["verified_isolation"])
+                and not bool(row["is_simulated"])
+            ),
             "outbound_policy": json.loads(row["outbound_policy_json"]),
             "is_simulated": bool(row["is_simulated"]),
             "missing_requirements": validation_issues,
@@ -196,7 +200,10 @@ class AgentRegistry:
                     available_models_json = ?,
                     reasoning_effort = ?, supported_efforts_json = ?,
                     role_default = ?, outbound_policy_json = ?, config_source = 'local_user_override',
-                    model_capabilities_json = ?, updated_at = ?
+                    model_capabilities_json = ?,
+                    probe_status = CASE WHEN executable != ? OR args_json != ? THEN 'unverified' ELSE probe_status END,
+                    verified_isolation = CASE WHEN executable != ? OR args_json != ? THEN 0 ELSE verified_isolation END,
+                    updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -210,6 +217,10 @@ class AgentRegistry:
                     role_default,
                     json.dumps(outbound_policy, ensure_ascii=False),
                     json.dumps(caps.model_available, ensure_ascii=False),
+                    str(executable or "").strip(),
+                    json.dumps(list(args) if isinstance(args, list) else [], ensure_ascii=False),
+                    str(executable or "").strip(),
+                    json.dumps(list(args) if isinstance(args, list) else [], ensure_ascii=False),
                     utc_now_iso(),
                     agent_id,
                 ),
@@ -217,7 +228,7 @@ class AgentRegistry:
             updated = conn.execute("SELECT * FROM agent_profiles WHERE id = ?", (agent_id,)).fetchone()
             return self._serialize_profile(updated)
 
-    def probe_agent(self, agent_id: str) -> dict[str, Any]:
+    def probe_agent(self, agent_id: str, *, verify_isolation: bool = False) -> dict[str, Any]:
         if agent_id not in self.adapters:
             raise KeyError(f"未注册的 Agent: {agent_id}")
 
@@ -267,17 +278,30 @@ class AgentRegistry:
                 ),
             )
             updated = conn.execute("SELECT * FROM agent_profiles WHERE id = ?", (agent_id,)).fetchone()
-            serialized = self._serialize_profile(updated)
-            serialized["probe_result"] = {
-                "status": effective_status,
-                "available": result.available,
-                "version": readiness_stages.get("version_output") or result.version,
-                "message": result.message,
-                "missing_requirements": result.missing_requirements,
-                "is_simulated": result.is_simulated,
-                "readiness_stages": readiness_stages,
-            }
-            return serialized
+
+        isolation_res = None
+        if verify_isolation and not cfg.is_simulated and readiness_stages.get("handshake_verified"):
+            from ..services.live_executor import LiveAgentExecutor
+
+            isolation_res = LiveAgentExecutor(self.db).verify_agent_isolation(agent_id)
+            if isolation_res.get("verified_ready"):
+                readiness_stages["real_task_verified"] = True
+                effective_status = "verified_ready"
+            with self.db.readonly() as conn:
+                updated = conn.execute("SELECT * FROM agent_profiles WHERE id = ?", (agent_id,)).fetchone()
+
+        serialized = self._serialize_profile(updated)
+        serialized["probe_result"] = {
+            "status": effective_status,
+            "available": result.available or bool(readiness_stages.get("handshake_verified")),
+            "version": readiness_stages.get("version_output") or result.version,
+            "message": updated["probe_message"],
+            "missing_requirements": result.missing_requirements,
+            "is_simulated": result.is_simulated,
+            "readiness_stages": readiness_stages,
+            "isolation_verification": isolation_res,
+        }
+        return serialized
 
     def simulate_contract_scenario(
         self,

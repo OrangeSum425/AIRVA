@@ -376,6 +376,7 @@ class DesktopApi:
         self._tray_holder = tray_holder if tray_holder is not None else {}
         self._window: webview.Window | None = None
         self._latest_target: dict[str, Any] | None = None
+        self._notification_targets: list[dict[str, Any]] = []
 
     @property
     def _state(self) -> Any:
@@ -417,12 +418,20 @@ class DesktopApi:
         return {"ok": True, "path": str(chosen)}
 
     def notify(self, title: str, body: str, target_json: str = "") -> dict[str, Any]:
+        notif_id = f"notif_{secrets.token_hex(4)}"
+        parsed_target: dict[str, Any] | None = None
         if target_json:
             try:
                 parsed = json.loads(target_json)
                 if isinstance(parsed, dict):
-                    self._latest_target = parsed
-                    self._tray_holder["latest_target"] = parsed
+                    parsed_target = {**parsed, "notification_id": notif_id, "title": (str(title) or "MIRA")[:60]}
+                    self._latest_target = parsed_target
+                    self._notification_targets.append(parsed_target)
+                    # Keep bounded FIFO history (last 20) so older notifications A remain clickable even after B arrives
+                    if len(self._notification_targets) > 20:
+                        self._notification_targets = self._notification_targets[-20:]
+                    self._tray_holder["latest_target"] = parsed_target
+                    self._tray_holder["notification_targets"] = list(self._notification_targets)
             except Exception:
                 pass
         tray = self._tray_holder.get("icon")
@@ -432,10 +441,19 @@ class DesktopApi:
                 safe_title = (str(title) or "MIRA")[:60]
                 safe_body = (str(body) or "有新的待处理事项")[:120]
                 tray.notify(safe_body, safe_title)
-                return {"ok": True, "hasTarget": bool(self._latest_target)}
+                return {"ok": True, "notificationId": notif_id, "hasTarget": bool(parsed_target)}
             except Exception:
                 pass
-        return {"ok": False, "hasTarget": bool(self._latest_target)}
+        return {"ok": False, "notificationId": notif_id, "hasTarget": bool(parsed_target)}
+
+    def list_notifications(self) -> list[dict[str, Any]]:
+        return list(self._notification_targets)
+
+    def navigate_to_notification(self, notification_id: str) -> bool:
+        found = next((t for t in self._notification_targets if t.get("notification_id") == notification_id), None)
+        if not found:
+            return False
+        return self.navigate_to_target(found)
 
     def navigate_to_target(self, target: dict[str, Any] | None = None) -> bool:
         chosen = target or self._latest_target or self._tray_holder.get("latest_target")

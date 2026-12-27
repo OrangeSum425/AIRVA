@@ -98,6 +98,10 @@ def test_desktop_notification_target_deeplink(tmp_path: Path):
         json={"project_id": p2["id"], "task_id": t2["id"], "category": "scientific_ruling", "title": "项目B已过期裁决", "expires_at": past},
     ).json()["approval"]
 
+    # Save unsent draft in Project B session to prove clicking older Notification A preserves Project B draft!
+    sess_b = client.post(f"/api/tasks/{t2['id']}/sessions", headers=headers, json={"agent_profile_id": "codex", "title": "B会话"}).json()["session"]
+    client.put(f"/api/sessions/{sess_b['id']}/view", headers=headers, json={"draft_text": "项目B未发送草稿_KEEP"})
+
     tray_holder = {}
     api = mod.DesktopApi(app.state, port=18766, session_token="tok_notif", window_title="Test", tray_holder=tray_holder)
     captured_js: list[str] = []
@@ -108,14 +112,18 @@ def test_desktop_notification_target_deeplink(tmp_path: Path):
             return True
 
     api.attach_window(FakeWindow())
-    # Clicking notification for Project A routes back to exact originating project_id & approval_id
-    api.notify("待处理", "通知项目A有一项审批", f'{{"project_id":"{p1["id"]}","approval_id":"{a1["id"]}","view":"inbox"}}')
-    assert api.navigate_to_target() is True
-    assert p1["id"] in captured_js[-1] and a1["id"] in captured_js[-1] and "__miraNavigateTarget" in captured_js[-1]
+    # Sequential notifications from Project A, then Project B (B MUST NOT overwrite A!)
+    na = api.notify("待处理", "通知项目A有一项审批", f'{{"project_id":"{p1["id"]}","approval_id":"{a1["id"]}","view":"inbox"}}')
+    nb = api.notify("待处理", "通知项目B有一项审批", f'{{"project_id":"{p2["id"]}","approval_id":"{a2["id"]}","view":"inbox"}}')
+    assert len(api.list_notifications()) == 2
 
-    # Clicking notification for Project B's expired approval navigates to read-only expired item (409 on decision!)
-    api.notify("待处理", "通知项目B有一项审批", f'{{"project_id":"{p2["id"]}","approval_id":"{a2["id"]}","view":"inbox"}}')
-    assert api.navigate_to_target() is True
+    # Click OLDER Notification A first -> routes strictly back to Project A's approval while Project B draft stays intact!
+    assert api.navigate_to_notification(na["notificationId"]) is True
+    assert p1["id"] in captured_js[-1] and a1["id"] in captured_js[-1] and "__miraNavigateTarget" in captured_js[-1]
+    assert client.get(f"/api/sessions/{sess_b['id']}").json()["view"]["draft_text"] == "项目B未发送草稿_KEEP"
+
+    # Click Notification B (expired) -> navigates to read-only expired item (409 on decision!)
+    assert api.navigate_to_notification(nb["notificationId"]) is True
     assert p2["id"] in captured_js[-1] and a2["id"] in captured_js[-1]
     assert client.post(
         f"/api/inbox/{a2['id']}/decisions",
