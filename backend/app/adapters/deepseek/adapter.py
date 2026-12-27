@@ -30,12 +30,12 @@ class DeepSeekHarnessACPAdapter(SharedACPAdapter):
         return issues
 
     def supported_efforts(self, model_id: str | None = None) -> list[str]:
-        if (model_id or "deepseek-reasoner") == "deepseek-chat":
+        if (model_id or "deepseek-pro-4").lower() == "deepseek-chat":
             return ["off"]
-        return ["medium", "high"]
+        return ["low", "medium", "high", "xhigh"]
 
     def default_effort(self, model_id: str | None = None) -> str:
-        return "off" if (model_id or "") == "deepseek-chat" else "high"
+        return "off" if (model_id or "").lower() == "deepseek-chat" else "high"
 
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
         return CapabilityMatrix(

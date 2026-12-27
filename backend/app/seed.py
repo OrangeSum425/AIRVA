@@ -110,8 +110,8 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 json.dumps(["app-server"]),
                 None,
                 "config/agents.template.json",
-                "gpt-5-codex",
-                json.dumps(["gpt-5-codex", "gpt-5.4", "o4-mini"]),
+                "gpt-6.3-astra",
+                json.dumps(["gpt-6.3-astra", "gpt-5.4"]),
                 "high",
                 json.dumps(["low", "medium", "high", "xhigh"]),
                 json.dumps(
@@ -178,10 +178,10 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 json.dumps(["dsh", "--profile", "acp"]),
                 "",
                 "config/agents.template.json",
-                "deepseek-reasoner",
-                json.dumps(["deepseek-reasoner", "deepseek-chat"]),
+                "deepseek-pro-4",
+                json.dumps(["deepseek-pro-4", "deepseek-chat"]),
                 "high",
-                json.dumps(["medium", "high"]),
+                json.dumps(["low", "medium", "high", "xhigh"]),
                 json.dumps(
                     {
                         "vision": False,
@@ -212,10 +212,10 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 json.dumps(["acp"]),
                 None,
                 "config/agents.template.json",
-                "kimi-k2",
-                json.dumps(["kimi-k2", "kimi-k2-vision", "kimi-k2-thinking"]),
+                "kimi-k3",
+                json.dumps(["kimi-k3", "kimi-k3-thinking", "kimi-k3-vision"]),
                 "medium",
-                json.dumps(["off", "low", "medium"]),
+                json.dumps(["off", "low", "medium", "high"]),
                 json.dumps(
                     {
                         "vision": True,
@@ -232,7 +232,7 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 0,
                 "unprobed",
                 None,
-                "尚未执行受控本地探测；kimi-k2 默认无读图能力，审图需切换至支持视觉的模型。",
+                "尚未执行受控本地探测；kimi-k3 读图能力待实连探测核验，可切换至声明视觉模型 kimi-k3-vision 或添加自定义模型 ID。",
                 json.dumps({"allow_external_send": False, "allowed_materials": ["synthetic_demo_only"], "require_explicit_approval": True}),
                 0,
                 "共享 ACP 客户端（kimi acp）；区分加载历史与恢复会话，单轮结束后收到的后台更新按会话与运行 ID 隔离，不混入正式结论。",
@@ -294,7 +294,7 @@ def seed_synthetic_workspace(db: Database, snapshots: SnapshotStore) -> None:
                 actual_program_version, actual_model, actual_reasoning_effort, capabilities_snapshot_json, status, is_simulated, started_at
             ) VALUES
             ('run_author_sim_1', 'task-demo-01', 'antigravity', 'sess_author_sim_1', 'author', 'replay', 'replay-m0.1', 'gemini-neon (sim)', 'high', '{}', 'active', 1, ?),
-            ('run_reviewer_sim_1', 'task-demo-01', 'codex', 'sess_reviewer_sim_1', 'reviewer', 'replay', 'replay-m0.1', 'gpt-5-codex (sim)', 'high', '{}', 'active', 1, ?)
+            ('run_reviewer_sim_1', 'task-demo-01', 'codex', 'sess_reviewer_sim_1', 'reviewer', 'replay', 'replay-m0.1', 'gpt-6.3-astra (sim)', 'high', '{}', 'active', 1, ?)
             """,
             (now, now),
         )

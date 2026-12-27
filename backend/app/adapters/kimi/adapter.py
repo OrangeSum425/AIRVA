@@ -30,16 +30,17 @@ class KimiCodeACPAdapter(SharedACPAdapter):
         return issues
 
     def supported_efforts(self, model_id: str | None = None) -> list[str]:
-        if (model_id or "kimi-k2") == "kimi-k2-thinking":
-            return ["low", "medium", "high"]
-        return ["off", "low", "medium"]
+        selected = (model_id or "kimi-k3").lower()
+        if "thinking" in selected:
+            return ["low", "medium", "high", "xhigh"]
+        return ["off", "low", "medium", "high"]
 
     def default_effort(self, model_id: str | None = None) -> str:
-        return "high" if (model_id or "") == "kimi-k2-thinking" else "medium"
+        return "high" if "thinking" in (model_id or "").lower() else "medium"
 
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
-        vision_models = {"kimi-k2-vision"}
-        selected = model_id or "kimi-k2"
+        selected = (model_id or "kimi-k3").lower()
+        vision_capable = "vision" in selected
         return CapabilityMatrix(
             protocol_support={
                 "vision": True,
@@ -52,7 +53,7 @@ class KimiCodeACPAdapter(SharedACPAdapter):
                 "mcp": True,
             },
             model_available={
-                "selected_model_vision": selected in vision_models,
+                "selected_model_vision": vision_capable,
                 "available_verified": False,
             },
             verified_local_isolation=False,

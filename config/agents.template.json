@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "note": "Template only — contains no credentials, tokens, or personal paths. Copy to config/agents.local.json for local overrides.",
+  "note": "Local template defaults only (no credentials or personal paths). Actual available model IDs are read dynamically from each client during M1/M2 live probe, and users can add or edit custom model IDs locally.",
   "agents": [
     {
       "id": "codex",
@@ -10,8 +10,8 @@
       "executable": "codex",
       "args": ["app-server"],
       "runtime_cwd": null,
-      "model_id": "gpt-5-codex",
-      "available_models": ["gpt-5-codex", "gpt-5.4", "o4-mini"],
+      "model_id": "gpt-6.3-astra",
+      "available_models": ["gpt-6.3-astra", "gpt-5.4"],
       "reasoning_effort": "high",
       "outbound_policy": {
         "allow_external_send": false,
@@ -44,8 +44,8 @@
       "executable": "",
       "args": ["dsh", "--profile", "acp"],
       "runtime_cwd": "",
-      "model_id": "deepseek-reasoner",
-      "available_models": ["deepseek-reasoner", "deepseek-chat"],
+      "model_id": "deepseek-pro-4",
+      "available_models": ["deepseek-pro-4", "deepseek-chat"],
       "reasoning_effort": "high",
       "outbound_policy": {
         "allow_external_send": false,
@@ -61,8 +61,8 @@
       "executable": "kimi",
       "args": ["acp"],
       "runtime_cwd": null,
-      "model_id": "kimi-k2",
-      "available_models": ["kimi-k2", "kimi-k2-vision", "kimi-k2-thinking"],
+      "model_id": "kimi-k3",
+      "available_models": ["kimi-k3", "kimi-k3-thinking", "kimi-k3-vision"],
       "reasoning_effort": "medium",
       "outbound_policy": {
         "allow_external_send": false,

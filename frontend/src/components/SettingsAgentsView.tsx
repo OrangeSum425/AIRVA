@@ -46,6 +46,7 @@ export function SettingsAgentsView({
         argsStr: string;
         runtime_cwd: string;
         model_id: string;
+        available_models_str: string;
         reasoning_effort: string;
         role_default: 'author' | 'reviewer' | 'extra_reviewer';
         allow_external_send: boolean;
@@ -62,6 +63,7 @@ export function SettingsAgentsView({
         argsStr: ag.args.join(' '),
         runtime_cwd: ag.runtime_cwd || '',
         model_id: ag.model_id,
+        available_models_str: ag.available_models.join(', '),
         reasoning_effort: ag.reasoning_effort,
         role_default: ag.role_default,
         allow_external_send: Boolean(ag.outbound_policy.allow_external_send),
@@ -76,6 +78,7 @@ export function SettingsAgentsView({
       argsStr: string;
       runtime_cwd: string;
       model_id: string;
+      available_models_str: string;
       reasoning_effort: string;
       role_default: 'author' | 'reviewer' | 'extra_reviewer';
       allow_external_send: boolean;
@@ -96,11 +99,18 @@ export function SettingsAgentsView({
     const d = getDraft(ag);
     setBusyId(`save_${ag.id}`);
     try {
+      const parsedModels = d.available_models_str
+        .split(/[,，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const finalModels = parsedModels.length > 0 ? parsedModels : ag.available_models;
+      const finalModel = finalModels.includes(d.model_id) ? d.model_id : finalModels[0];
       await api.updateAgentConfig(ag.id, {
         executable: d.executable,
         args: d.argsStr.trim() ? d.argsStr.trim().split(/\s+/) : [],
         runtime_cwd: d.runtime_cwd.trim() || null,
-        model_id: d.model_id,
+        available_models: finalModels,
+        model_id: finalModel,
         reasoning_effort: d.reasoning_effort,
         role_default: d.role_default,
         outbound_policy: {
@@ -109,7 +119,7 @@ export function SettingsAgentsView({
         },
       });
       await onRefreshAgents();
-      onToast(`${ag.display_name} 配置已保存（模型 ${d.model_id} · 思考强度 ${formatEffortLabel(d.reasoning_effort)}）`);
+      onToast(`${ag.display_name} 配置已保存（模型 ${finalModel} · 思考强度 ${formatEffortLabel(d.reasoning_effort)}）`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存配置失败');
     } finally {
@@ -339,7 +349,18 @@ export function SettingsAgentsView({
                     </select>
                   </div>
                 </div>
-                <div style={{ marginTop: -2 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: -2 }}>
+                  <div>
+                    <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      本地候选模型列表（逗号分隔；M1/M2 实连探测后自动从账户拉取实际可用 ID）
+                    </label>
+                    <input
+                      className="input-clean mono"
+                      style={{ marginTop: 3, fontSize: 12 }}
+                      value={d.available_models_str}
+                      onChange={(e) => patchDraft(ag, { available_models_str: e.target.value })}
+                    />
+                  </div>
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
                     <input
                       type="checkbox"

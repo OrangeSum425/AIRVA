@@ -447,7 +447,7 @@ def run_desktop_smoke(
         # 8. Topbar Model & Reasoning Effort Popover + Chat inline controls + History + Settings
         js("document.querySelector('[data-testid=\"topbar-model-trigger\"]')?.click()")
         time.sleep(0.25)
-        js("document.querySelector('[data-testid=\"popover-model-gpt-5.4\"]')?.click()")
+        js("document.querySelector('[data-testid=\"popover-model-gpt-6.3-astra\"]')?.click()")
         time.sleep(0.35)
         js("document.querySelector('[data-testid=\"popover-effort-xhigh\"]')?.click()")
         time.sleep(0.35)
@@ -457,7 +457,7 @@ def run_desktop_smoke(
         }))()""")
         record(
             "D08_topbar_model_and_effort_switch",
-            bool(pop_ok["popoverVisible"] and "gpt-5.4" in pop_ok["triggerText"] and "极高" in pop_ok["triggerText"]),
+            bool(pop_ok["popoverVisible"] and "gpt-6.3-astra" in pop_ok["triggerText"] and "极高" in pop_ok["triggerText"]),
             pop_ok,
         )
         snap("07_desktop_model_effort_popover")

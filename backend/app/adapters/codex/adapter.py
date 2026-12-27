@@ -46,15 +46,15 @@ class CodexAppServerAdapter(AgentAdapter):
         return issues
 
     def supported_efforts(self, model_id: str | None = None) -> list[str]:
-        if (model_id or "gpt-5-codex") == "o4-mini":
-            return ["low", "medium", "high"]
         return ["low", "medium", "high", "xhigh"]
 
     def default_effort(self, model_id: str | None = None) -> str:
-        return "medium" if (model_id or "") == "o4-mini" else "high"
+        return "high"
 
     def capability_sample(self, model_id: str | None = None) -> CapabilityMatrix:
-        vision_models = {"gpt-5-codex", "gpt-5.4", "gpt-5", "o4-mini"}
+        # Unknown/unprobed custom models keep available_verified=False until M1 live handshake
+        selected = (model_id or "gpt-6.3-astra").lower()
+        vision_capable = any(tok in selected for tok in ("astra", "gpt-6", "gpt-5", "vision"))
         return CapabilityMatrix(
             protocol_support={
                 "vision": True,
@@ -67,7 +67,7 @@ class CodexAppServerAdapter(AgentAdapter):
                 "mcp": True,
             },
             model_available={
-                "selected_model_vision": (model_id or "gpt-5-codex") in vision_models,
+                "selected_model_vision": vision_capable,
                 "available_verified": False,
             },
             verified_local_isolation=False,

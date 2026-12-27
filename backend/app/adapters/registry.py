@@ -113,6 +113,15 @@ class AgentRegistry:
             role_default = updates.get("role_default", row["role_default"])
             outbound_policy = updates.get("outbound_policy", json.loads(row["outbound_policy_json"]))
             available_models = json.loads(row["available_models_json"])
+            if "available_models" in updates and isinstance(updates["available_models"], list):
+                cleaned_models = []
+                for m in updates["available_models"]:
+                    ms = str(m or "").strip()
+                    if ms and ms not in cleaned_models:
+                        cleaned_models.append(ms)
+                if not cleaned_models:
+                    raise ValueError("候选模型列表不能为空")
+                available_models = cleaned_models
             explicit_effort = "reasoning_effort" in updates
             reasoning_effort = updates.get("reasoning_effort", row["reasoning_effort"])
 
@@ -142,6 +151,7 @@ class AgentRegistry:
                 """
                 UPDATE agent_profiles
                 SET executable = ?, args_json = ?, runtime_cwd = ?, model_id = ?,
+                    available_models_json = ?,
                     reasoning_effort = ?, supported_efforts_json = ?,
                     role_default = ?, outbound_policy_json = ?, config_source = 'local_user_override',
                     model_capabilities_json = ?, updated_at = ?
@@ -152,6 +162,7 @@ class AgentRegistry:
                     json.dumps(list(args) if isinstance(args, list) else [], ensure_ascii=False),
                     runtime_cwd if runtime_cwd is not None else None,
                     str(model_id or "").strip(),
+                    json.dumps(available_models, ensure_ascii=False),
                     str(reasoning_effort),
                     json.dumps(allowed_efforts, ensure_ascii=False),
                     role_default,

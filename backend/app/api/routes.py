@@ -45,6 +45,7 @@ class AgentConfigUpdateRequest(BaseModel):
     args: list[str] | None = None
     runtime_cwd: str | None = None
     model_id: str | None = None
+    available_models: list[str] | None = None
     reasoning_effort: str | None = None
     role_default: str | None = None
     outbound_policy: dict[str, Any] | None = None

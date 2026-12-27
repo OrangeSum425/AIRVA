@@ -37,7 +37,7 @@ def _make_profile(
 
 def test_codex_adapter_contract():
     ad = CodexAppServerAdapter()
-    prof = _make_profile("codex", "codex_app_server", "nonexistent_codex_bin_xyz", ["app-server"], "gpt-5-codex", ["gpt-5-codex"])
+    prof = _make_profile("codex", "codex_app_server", "nonexistent_codex_bin_xyz", ["app-server"], "gpt-6.3-astra", ["gpt-6.3-astra"])
     assert ad.validate_config(prof) == []
     probe = ad.probe(prof)
     assert probe.status == "not_detected"
@@ -65,14 +65,14 @@ def test_antigravity_adapter_contract_forbids_silent_model_fallback():
 
 def test_deepseek_adapter_separate_runtime_cwd_and_shell_injection_guard():
     ad = DeepSeekHarnessACPAdapter()
-    unconf = _make_profile("deepseek", "acp", "", ["dsh", "--profile", "acp"], "deepseek-reasoner", ["deepseek-reasoner"], runtime_cwd="")
+    unconf = _make_profile("deepseek", "acp", "", ["dsh", "--profile", "acp"], "deepseek-pro-4", ["deepseek-pro-4"], runtime_cwd="")
     probe = ad.probe(unconf)
     assert probe.status == "unconfigured"
     assert probe.capabilities.protocol_support["vision"] is False
     assert probe.capabilities.model_available["selected_model_vision"] is False
 
     # Spawn spec separates runtime_cwd from task_workspace and disables shell=True
-    conf = _make_profile("deepseek", "acp", "pnpm", ["dsh", "--profile", "acp"], "deepseek-reasoner", ["deepseek-reasoner"], runtime_cwd="/opt/deepseek-harness")
+    conf = _make_profile("deepseek", "acp", "pnpm", ["dsh", "--profile", "acp"], "deepseek-pro-4", ["deepseek-pro-4"], runtime_cwd="/opt/deepseek-harness")
     spec = ad.build_spawn_spec(conf, task_workspace="/tmp/authorized_task_dir")
     assert spec["shell"] is False
     assert spec["argv"] == ["pnpm", "dsh", "--profile", "acp"]
@@ -80,15 +80,15 @@ def test_deepseek_adapter_separate_runtime_cwd_and_shell_injection_guard():
     assert spec["task_workspace"] == "/tmp/authorized_task_dir"
 
     # Rejects shell metacharacters in executable
-    evil = _make_profile("deepseek", "acp", "pnpm; rm -rf /", ["dsh"], "deepseek-reasoner", ["deepseek-reasoner"], runtime_cwd="/tmp")
+    evil = _make_profile("deepseek", "acp", "pnpm; rm -rf /", ["dsh"], "deepseek-pro-4", ["deepseek-pro-4"], runtime_cwd="/tmp")
     with pytest.raises(ValueError):
         ad.build_spawn_spec(evil, "/tmp")
 
 
 def test_kimi_adapter_distinguishes_vision_models_and_history():
     ad = KimiCodeACPAdapter()
-    caps_text = ad.capability_sample("kimi-k2")
-    caps_vis = ad.capability_sample("kimi-k2-vision")
+    caps_text = ad.capability_sample("kimi-k3")
+    caps_vis = ad.capability_sample("kimi-k3-vision")
     assert caps_text.protocol_support["history_replay"] is True
     assert caps_text.model_available["selected_model_vision"] is False
     assert caps_vis.model_available["selected_model_vision"] is True
@@ -96,7 +96,7 @@ def test_kimi_adapter_distinguishes_vision_models_and_history():
 
 def test_replay_adapter_all_scenarios_marked_simulated():
     rep = ReplayAdapter()
-    prof = _make_profile("kimi", "acp", "kimi", ["acp"], "kimi-k2", ["kimi-k2"])
+    prof = _make_profile("kimi", "acp", "kimi", ["acp"], "kimi-k3", ["kimi-k3"])
     sess = rep.open(prof, workspace="synthetic_demo", role="extra_reviewer", policy={})
     assert rep.resume(sess) is sess
 
@@ -122,21 +122,26 @@ def test_model_and_reasoning_effort_switching_contract(tmp_path):
     client = TestClient(app)
     headers = {"X-Workbench-Session": LOCAL_SESSION_TOKEN}
 
-    # 1. Valid switch: Codex gpt-5.4 + xhigh
+    # 1. Default 2026-12 lineup check + valid switch: Codex gpt-6.3-astra + xhigh
+    init_agents = {a["id"]: a for a in client.get("/api/agents").json()["agents"]}
+    assert init_agents["codex"]["model_id"] == "gpt-6.3-astra"
+    assert init_agents["deepseek"]["model_id"] == "deepseek-pro-4"
+    assert init_agents["kimi"]["model_id"] == "kimi-k3"
+
     ok = client.put(
         "/api/agents/codex/config",
         headers=headers,
-        json={"model_id": "gpt-5.4", "reasoning_effort": "xhigh"},
+        json={"model_id": "gpt-6.3-astra", "reasoning_effort": "xhigh"},
     )
     assert ok.status_code == 200
-    assert ok.json()["agent"]["model_id"] == "gpt-5.4"
+    assert ok.json()["agent"]["model_id"] == "gpt-6.3-astra"
     assert ok.json()["agent"]["reasoning_effort"] == "xhigh"
 
-    # 2. Invalid effort for model (o4-mini does NOT support xhigh) -> rejected 400 without silent downgrade!
+    # 2. Invalid effort for model (gemini-carbon does NOT support xhigh) -> rejected 400 without silent downgrade!
     bad = client.put(
-        "/api/agents/codex/config",
+        "/api/agents/antigravity/config",
         headers=headers,
-        json={"model_id": "o4-mini", "reasoning_effort": "xhigh"},
+        json={"model_id": "gemini-carbon", "reasoning_effort": "xhigh"},
     )
     assert bad.status_code == 400
     assert "禁止静默降档" in bad.json()["detail"]
@@ -150,6 +155,15 @@ def test_model_and_reasoning_effort_switching_contract(tmp_path):
     assert ds.status_code == 200
     assert ds.json()["agent"]["reasoning_effort"] == "off"
 
+    # 3b. Adding a custom model ID dynamically works cleanly
+    custom = client.put(
+        "/api/agents/kimi/config",
+        headers=headers,
+        json={"available_models": ["kimi-k3", "kimi-k3-pro-custom"], "model_id": "kimi-k3-pro-custom"},
+    )
+    assert custom.status_code == 200
+    assert custom.json()["agent"]["model_id"] == "kimi-k3-pro-custom"
+
     # 4. Chat message records exact model_id and reasoning_effort and persists across restart
     chat_res = client.post(
         "/api/tasks/task-demo-01/chat/codex",
@@ -157,18 +171,19 @@ def test_model_and_reasoning_effort_switching_contract(tmp_path):
         json={"content": "请以极高思考强度复核 B0", "artifact_id": "B0", "revision_id": "rev_b0_v1"},
     )
     assert chat_res.status_code == 200
-    assert chat_res.json()["model_id"] == "gpt-5.4"
+    assert chat_res.json()["model_id"] == "gpt-6.3-astra"
     assert chat_res.json()["reasoning_effort"] == "xhigh"
     msgs = chat_res.json()["chat"]["messages"]
-    assert msgs[-1]["model_id"] == "gpt-5.4"
+    assert msgs[-1]["model_id"] == "gpt-6.3-astra"
     assert msgs[-1]["reasoning_effort"] == "xhigh"
 
-    # Restart fresh app instance -> verify model + effort persisted in SQLite
+    # Restart fresh app instance -> verify model + effort + custom model persisted in SQLite
     app2 = create_app(runtime_paths=paths, seed=True)
     client2 = TestClient(app2)
     agents2 = {a["id"]: a for a in client2.get("/api/agents").json()["agents"]}
-    assert agents2["codex"]["model_id"] == "gpt-5.4"
+    assert agents2["codex"]["model_id"] == "gpt-6.3-astra"
     assert agents2["codex"]["reasoning_effort"] == "xhigh"
     assert agents2["deepseek"]["model_id"] == "deepseek-chat"
     assert agents2["deepseek"]["reasoning_effort"] == "off"
+    assert agents2["kimi"]["model_id"] == "kimi-k3-pro-custom"
 

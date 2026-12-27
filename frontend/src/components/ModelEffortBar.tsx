@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Brain, ChevronDown, Cpu, Eye, EyeOff } from 'lucide-react';
+import { Brain, ChevronDown, Cpu, Eye, EyeOff, Plus } from 'lucide-react';
 import { api } from '../api/client';
 import type { AgentProfile } from '../types/workbench';
 
@@ -33,6 +33,7 @@ export function ModelEffortPopover({
 }: ModelEffortPopoverProps) {
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [customModelInput, setCustomModelInput] = useState('');
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
   const realAgents = agents.filter((a) => a.id !== 'replay');
@@ -101,6 +102,28 @@ export function ModelEffortPopover({
     }
   };
 
+  const handleAddCustomModel = async () => {
+    const trimmed = customModelInput.trim();
+    if (!trimmed) return;
+    setSaving(true);
+    try {
+      const nextList = active.available_models.includes(trimmed)
+        ? active.available_models
+        : [...active.available_models, trimmed];
+      await api.updateAgentConfig(active.id, {
+        available_models: nextList,
+        model_id: trimmed,
+      });
+      setCustomModelInput('');
+      await onAgentsUpdated();
+      onToast(`${active.display_name} 已添加并切换至自定义模型：${trimmed}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '添加自定义模型失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div ref={wrapRef} className="model-popover-wrap">
       <button
@@ -126,7 +149,7 @@ export function ModelEffortPopover({
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <strong style={{ fontSize: 12.5 }}>模型与思考强度</strong>
             <span className="pill pill-sim" style={{ fontSize: 10.5 }}>
-              仅本地配置 · 不静默换模型
+              本地模板 / 可自定义
             </span>
           </div>
 
@@ -189,6 +212,31 @@ export function ModelEffortPopover({
                   </button>
                 );
               })}
+            </div>
+            <div style={{ display: 'flex', gap: 5, marginTop: 2 }}>
+              <input
+                className="input-clean mono"
+                style={{ padding: '4px 7px', fontSize: 11.5 }}
+                placeholder="添加自定义模型 ID（实连后动态拉取）…"
+                value={customModelInput}
+                onChange={(e) => setCustomModelInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleAddCustomModel();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={saving || !customModelInput.trim()}
+                onClick={() => void handleAddCustomModel()}
+                title="添加并切换到该模型 ID"
+              >
+                <Plus size={12} />
+                添加
+              </button>
             </div>
           </div>
 
