@@ -13,6 +13,7 @@ from .codex import CodexAppServerAdapter
 from .deepseek import DeepSeekHarnessACPAdapter
 from .kimi import KimiCodeACPAdapter
 from .replay import ReplayAdapter, VALID_REPLAY_SCENARIOS
+from .stdio_rpc import probe_stdio_readiness_stages
 
 
 class AgentRegistry:
@@ -227,6 +228,24 @@ class AgentRegistry:
             cfg = self._row_to_config(row)
             adapter = self.adapters[agent_id]
             result: ProbeResult = adapter.probe(cfg)
+            readiness_stages = (
+                probe_stdio_readiness_stages(
+                    cfg.executable,
+                    cfg.args,
+                    protocol=cfg.transport,
+                    cwd=cfg.runtime_cwd,
+                )
+                if not cfg.is_simulated and cfg.executable
+                else {
+                    "path_detected": False,
+                    "desktop_launchable": False,
+                    "handshake_verified": False,
+                    "real_task_verified": False,
+                }
+            )
+            effective_status = result.status
+            if not cfg.is_simulated and readiness_stages.get("handshake_verified"):
+                effective_status = "detected_unverified_isolation"
 
             conn.execute(
                 """
@@ -237,8 +256,8 @@ class AgentRegistry:
                 WHERE id = ?
                 """,
                 (
-                    result.status,
-                    result.version,
+                    effective_status,
+                    readiness_stages.get("version_output") or result.version,
                     result.message,
                     json.dumps(result.capabilities.protocol_support, ensure_ascii=False),
                     json.dumps(result.capabilities.model_available, ensure_ascii=False),
@@ -250,12 +269,13 @@ class AgentRegistry:
             updated = conn.execute("SELECT * FROM agent_profiles WHERE id = ?", (agent_id,)).fetchone()
             serialized = self._serialize_profile(updated)
             serialized["probe_result"] = {
-                "status": result.status,
+                "status": effective_status,
                 "available": result.available,
-                "version": result.version,
+                "version": readiness_stages.get("version_output") or result.version,
                 "message": result.message,
                 "missing_requirements": result.missing_requirements,
                 "is_simulated": result.is_simulated,
+                "readiness_stages": readiness_stages,
             }
             return serialized
 

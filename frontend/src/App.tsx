@@ -18,11 +18,13 @@ import {
   Pause,
   Play,
   Plus,
+  PanelRight,
   Settings,
   Settings2,
   Sparkles,
   Sun,
   Terminal,
+  X,
 } from 'lucide-react';
 import { api } from './api/client';
 import { getDesktopBridge } from './api/desktopBridge';
@@ -87,10 +89,10 @@ export function App() {
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(null);
   const [rightWidth, setRightWidth] = useState<number>(324);
   const [worklogOpen, setWorklogOpen] = useState<boolean>(false);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [showPlainGuide, setShowPlainGuide] = useState<boolean>(false);
   const [highlightedFindingId, setHighlightedFindingId] = useState<string | null>(null);
   const [pendingFindingAnchor, setPendingFindingAnchor] = useState<AnchorSnapshot | null>(null);
+  const [inspectorDrawerOpen, setInspectorDrawerOpen] = useState<boolean>(false);
 
   // Preferences
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
@@ -157,6 +159,7 @@ export function App() {
       const narrow = window.innerWidth < 1100;
       setIsNarrow(narrow);
       setRailOpen(!narrow);
+      if (!narrow) setInspectorDrawerOpen(false);
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
@@ -203,6 +206,37 @@ export function App() {
       return null;
     }
   }, [selectedArtifactId]);
+
+  // Desktop notification deep-link bridge (T22)
+  useEffect(() => {
+    const w = window as unknown as {
+      __miraNavigateTarget?: (target: {
+        project_id?: string;
+        task_id?: string;
+        approval_id?: string;
+        view?: PrimaryView;
+      }) => void;
+    };
+    w.__miraNavigateTarget = (target) => {
+      if (!target || typeof target !== 'object') return;
+      if (target.project_id) setActiveProjectId(target.project_id);
+      if (target.task_id) {
+        setActiveTaskId(target.task_id);
+        void refreshTaskDetail(target.task_id);
+      }
+      if (target.approval_id) {
+        setInboxFocusId(target.approval_id);
+        setActiveView('inbox');
+        return;
+      }
+      if (target.view) {
+        setActiveView(target.view);
+      }
+    };
+    return () => {
+      delete w.__miraNavigateTarget;
+    };
+  }, [refreshTaskDetail]);
 
   const refreshWorkspace = useCallback(
     async (preferredProjectId?: string | null, preferredTaskId?: string | null) => {
@@ -366,20 +400,6 @@ export function App() {
       currentArtifact.revisions[0]
     );
   }, [currentArtifact, selectedRevisionId]);
-
-  const groupedArtifacts = useMemo(() => {
-    if (!taskState) return [];
-    const groups: Array<{ name: string; items: ArtifactData[] }> = [];
-    for (const art of taskState.artifacts) {
-      let g = groups.find((x) => x.name === art.group_name);
-      if (!g) {
-        g = { name: art.group_name, items: [] };
-        groups.push(g);
-      }
-      g.items.push(art);
-    }
-    return groups;
-  }, [taskState]);
 
   const navigateView = (view: PrimaryView) => {
     setActiveView(view);
@@ -1130,218 +1150,232 @@ export function App() {
             onToast={showToast}
           />
         ) : activeView === 'results' && taskState && currentArtifact && currentRevision ? (
-          /* Preserved M0 Three-Pane Figure Review Workspace inside Results Tab */
-          <div className="workspace-body" data-testid="results-workspace">
-            {/* Artifact List Sub-Rail */}
-            <aside className="left-sidebar" style={{ width: 172 }}>
-              <div className="sidebar-section">
-                <div className="sidebar-heading">
-                  <span>图件列表</span>
-                  <span className="mono">{taskState.artifacts.length}</span>
-                </div>
-                {groupedArtifacts.map((g) => {
-                  const collapsed = Boolean(collapsedGroups[g.name]);
+          /* Figure-First Review Workspace (Compact top artifact selector strip + Figure above the fold) */
+          <div className="results-shell" data-testid="results-workspace">
+            {/* Compact Single-Row Figure Selector Strip (replaces redundant second left sidebar) */}
+            <div className="figure-selector-bar" data-testid="figure-selector-bar">
+              <div className="figure-selector-pills">
+                {taskState.artifacts.map((art) => {
+                  const isActive = art.id === currentArtifact.id;
+                  const artFindings = taskState.findings.filter(
+                    (f) => f.artifact_id === art.id && f.status !== 'resolved'
+                  );
+                  const hasBlocking = artFindings.some((f) => f.severity === 'blocking');
+                  const hasOpen = artFindings.length > 0;
                   return (
-                    <div key={g.name} style={{ marginBottom: 4 }}>
-                      <button
-                        type="button"
-                        className="group-header"
-                        onClick={() =>
-                          setCollapsedGroups((prev) => ({ ...prev, [g.name]: !collapsed }))
-                        }
-                      >
-                        {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                        <span>{g.name}</span>
-                      </button>
-                      {!collapsed &&
-                        g.items.map((art) => {
-                          const isActive = art.id === currentArtifact.id;
-                          const artFindings = taskState.findings.filter(
-                            (f) => f.artifact_id === art.id && f.status !== 'resolved'
-                          );
-                          const hasBlocking = artFindings.some((f) => f.severity === 'blocking');
-                          const hasOpen = artFindings.length > 0;
-                          return (
-                            <button
-                              key={art.id}
-                              type="button"
-                              data-testid={`artifact-item-${art.id}`}
-                              className={`artifact-item ${isActive ? 'active' : ''}`}
-                              onClick={() => handleSelectArtifact(art)}
-                            >
-                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                <span className="artifact-code">{art.code}</span>
-                                <span>{art.title}</span>
-                              </span>
-                              <span
-                                className={`status-dot ${
-                                  hasBlocking ? 'dot-blocking' : hasOpen ? 'dot-open' : 'dot-pass'
-                                }`}
-                              />
-                            </button>
-                          );
-                        })}
-                    </div>
+                    <button
+                      key={art.id}
+                      type="button"
+                      data-testid={`artifact-item-${art.id}`}
+                      className={`figure-pill-btn ${isActive ? 'active' : ''}`}
+                      onClick={() => handleSelectArtifact(art)}
+                    >
+                      <span className="artifact-code" style={{ marginRight: 2 }}>{art.code}</span>
+                      <span>{art.title}</span>
+                      <span
+                        className={`status-dot ${
+                          hasBlocking ? 'dot-blocking' : hasOpen ? 'dot-open' : 'dot-pass'
+                        }`}
+                      />
+                    </button>
                   );
                 })}
               </div>
 
-              <div className="sidebar-footer">
-                <div className="snapshot-mini">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontWeight: 600 }}>三轨签收状态</span>
-                    <span className="pill" style={{ fontSize: 10.5 }}>
-                      第 {taskState.task.confirmation_round} 轮
-                    </span>
+              <div className="figure-selector-meta">
+                <div className="signoff-mini-strip" title="三轨签收状态">
+                  <span>图件：{taskState.task.signoff_tracks.figure_approved ? '已确认' : '待确认'}</span>
+                  <span>·</span>
+                  <span>数值：{taskState.task.signoff_tracks.numeric_approved ? '已通过' : '待核验'}</span>
+                  <span>·</span>
+                  <span>讲稿：{taskState.task.signoff_tracks.ppt_updated ? '已同步' : '未同步'}</span>
+                </div>
+                {isNarrow && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${inspectorDrawerOpen ? 'btn-primary' : ''}`}
+                    data-testid="toggle-inspector-drawer-btn"
+                    onClick={() => setInspectorDrawerOpen((o) => !o)}
+                  >
+                    <PanelRight size={13} />
+                    图件备注
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="workspace-body">
+              {/* Center Formal Output — Figure IMMEDIATELY under 1-line conclusion */}
+              <section className="center-column">
+                <div className="formal-scroll">
+                  <div className="formal-header">
+                    <div className="eyebrow-row">
+                      <span className="eyebrow-label">
+                        <BookOpen size={13} />
+                        <span>正式输出 · {currentArtifact.code}</span>
+                        <span>·</span>
+                        <span>{currentArtifact.title}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => setShowPlainGuide((v) => !v)}
+                      >
+                        <HelpCircle size={13} />
+                        {showPlainGuide ? '收起通俗导读' : '通俗导读'}
+                      </button>
+                    </div>
+
+                    <h1 className="claim-statement" data-testid="formal-claim-statement">
+                      {currentRevision.claim?.statement || currentArtifact.title}
+                    </h1>
+
+                    {showPlainGuide && currentRevision.claim?.plain_language_guide && (
+                      <div className="plain-guide-box">
+                        {currentRevision.claim.plain_language_guide}
+                      </div>
+                    )}
                   </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 12 }}>
-                    <div>图件口径：{taskState.task.signoff_tracks.figure_approved ? '已确认' : '待确认'}</div>
-                    <div>数值复算：{taskState.task.signoff_tracks.numeric_approved ? '已通过' : '待核验'}</div>
-                    <div>讲稿同步：{taskState.task.signoff_tracks.ppt_updated ? '已同步' : '未同步'}</div>
-                  </div>
-                  <details className="tech-details" style={{ paddingTop: 4 }}>
-                    <summary>技术快照</summary>
-                    <div className="mono" style={{ fontSize: 10.5, marginTop: 4, wordBreak: 'break-all' }}>
-                      {taskState.task.review_snapshot_id}
+
+                  {/* Scientific Plot IMMEDIATELY visible above the fold (wide & 960x700 narrow) */}
+                  <FigureViewer
+                    artifact={currentArtifact}
+                    revision={currentRevision}
+                    selectedObjectId={selectedObjectId}
+                    highlightedFindingId={highlightedFindingId}
+                    currentFindings={currentFindings}
+                    onSelectRevision={(revId) => {
+                      setSelectedRevisionId(revId);
+                      setHighlightedFindingId(null);
+                      persistUi({ revision_id: revId });
+                    }}
+                    onSelectObject={(oid) => {
+                      setSelectedObjectId(oid);
+                      persistUi({ selected_object_id: oid });
+                    }}
+                    onSelectFinding={(fid) => setHighlightedFindingId(fid)}
+                    onCreateAnchoredFinding={(anchor) => setPendingFindingAnchor(anchor)}
+                    onToast={showToast}
+                  />
+
+                  {/* Scope & Limitations placed cleanly BELOW the Figure */}
+                  {currentRevision.claim && (
+                    <div className="scope-strip">
+                      <div className="scope-card">
+                        <div className="scope-card-title" style={{ color: 'var(--pass-fg)' }}>
+                          <CheckCircle2 size={13} />
+                          已核验范围
+                        </div>
+                        <div style={{ color: 'var(--text-secondary)' }}>
+                          {currentRevision.claim.verified_scope.join('；') || '暂未完成全部核验'}
+                        </div>
+                      </div>
+                      <div className="scope-card">
+                        <div className="scope-card-title" style={{ color: 'var(--warn-fg)' }}>
+                          未核实缺口与限制
+                        </div>
+                        <div style={{ color: 'var(--text-secondary)' }}>
+                          {[
+                            ...currentRevision.claim.unverified_gaps,
+                            ...currentRevision.claim.limitations,
+                          ].join('；') || '无'}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <details className="tech-details">
+                    <summary>审核快照与轮次信息（第 {taskState.task.confirmation_round} 轮）</summary>
+                    <div className="mono" style={{ fontSize: 11.5, marginTop: 4, wordBreak: 'break-all' }}>
+                      review_snapshot_id: {taskState.task.review_snapshot_id}
                     </div>
                   </details>
                 </div>
-              </div>
-            </aside>
 
-            {/* Center Formal Output + FigureViewer + Worklog Dock */}
-            <section className="center-column">
-              <div className="formal-scroll">
-                <div className="formal-header">
-                  <div className="eyebrow-row">
-                    <span className="eyebrow-label">
-                      <BookOpen size={13} />
-                      <span>正式输出 · {currentArtifact.code}</span>
-                      <span>·</span>
-                      <span>{currentArtifact.title}</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={() => setShowPlainGuide((v) => !v)}
-                    >
-                      <HelpCircle size={13} />
-                      {showPlainGuide ? '收起通俗导读' : '通俗导读'}
-                    </button>
-                  </div>
-
-                  <h1 className="claim-statement" data-testid="formal-claim-statement">
-                    {currentRevision.claim?.statement || currentArtifact.title}
-                  </h1>
-
-                  {showPlainGuide && currentRevision.claim?.plain_language_guide && (
-                    <div className="plain-guide-box">
-                      {currentRevision.claim.plain_language_guide}
-                    </div>
-                  )}
-                </div>
-
-                {currentRevision.claim && (
-                  <div className="scope-strip">
-                    <div className="scope-card">
-                      <div className="scope-card-title" style={{ color: 'var(--pass-fg)' }}>
-                        <CheckCircle2 size={13} />
-                        已核验范围
-                      </div>
-                      <div style={{ color: 'var(--text-secondary)' }}>
-                        {currentRevision.claim.verified_scope.join('；') || '暂未完成全部核验'}
-                      </div>
-                    </div>
-                    <div className="scope-card">
-                      <div className="scope-card-title" style={{ color: 'var(--warn-fg)' }}>
-                        未核实缺口与限制
-                      </div>
-                      <div style={{ color: 'var(--text-secondary)' }}>
-                        {[
-                          ...currentRevision.claim.unverified_gaps,
-                          ...currentRevision.claim.limitations,
-                        ].join('；') || '无'}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                <FigureViewer
+                <WorklogDrawer
+                  open={worklogOpen}
+                  onToggle={() => {
+                    const next = !worklogOpen;
+                    setWorklogOpen(next);
+                    persistUi({ worklog_open: next });
+                  }}
+                  events={events}
                   artifact={currentArtifact}
                   revision={currentRevision}
-                  selectedObjectId={selectedObjectId}
-                  highlightedFindingId={highlightedFindingId}
-                  currentFindings={currentFindings}
-                  onSelectRevision={(revId) => {
-                    setSelectedRevisionId(revId);
-                    setHighlightedFindingId(null);
-                    persistUi({ revision_id: revId });
-                  }}
-                  onSelectObject={(oid) => {
-                    setSelectedObjectId(oid);
-                    persistUi({ selected_object_id: oid });
-                  }}
-                  onSelectFinding={(fid) => setHighlightedFindingId(fid)}
-                  onCreateAnchoredFinding={(anchor) => setPendingFindingAnchor(anchor)}
-                  onToast={showToast}
+                  taskState={taskState.task.state}
+                  pauseReason={taskState.task.pause_reason}
+                  escalationReason={taskState.task.escalation_reason}
+                  onQuickAsk={() => navigateView('chat')}
                 />
-              </div>
+              </section>
 
-              <WorklogDrawer
-                open={worklogOpen}
-                onToggle={() => {
-                  const next = !worklogOpen;
-                  setWorklogOpen(next);
-                  persistUi({ worklog_open: next });
-                }}
-                events={events}
-                artifact={currentArtifact}
-                revision={currentRevision}
-                taskState={taskState.task.state}
-                pauseReason={taskState.task.pause_reason}
-                escalationReason={taskState.task.escalation_reason}
-                onQuickAsk={() => navigateView('chat')}
-              />
-            </section>
+              {/* Right Resizer (wide screen only) */}
+              {!isNarrow && (
+                <div
+                  className="resizer"
+                  onMouseDown={() => {
+                    draggingRef.current = 'right';
+                    document.body.style.cursor = 'col-resize';
+                  }}
+                />
+              )}
 
-            {/* Right Resizer */}
-            <div
-              className="resizer"
-              onMouseDown={() => {
-                draggingRef.current = 'right';
-                document.body.style.cursor = 'col-resize';
-              }}
-            />
-
-            {/* Right Inspector Panel */}
-            <aside className="right-inspector" style={{ width: rightWidth }}>
-              <InspectorPanel
-                taskId={taskState.task.id}
-                snapshotId={taskState.task.review_snapshot_id}
-                artifact={currentArtifact}
-                revision={currentRevision}
-                selectedObjectId={selectedObjectId}
-                highlightedFindingId={highlightedFindingId}
-                currentFindings={currentFindings}
-                historicalFindings={historicalFindings}
-                artifactChecks={artifactChecks}
-                onSelectObject={(oid) => {
-                  setSelectedObjectId(oid);
-                  persistUi({ selected_object_id: oid });
-                }}
-                onSelectRevision={(revId) => {
-                  setSelectedRevisionId(revId);
-                  persistUi({ revision_id: revId });
-                }}
-                onSelectFinding={(fid) => setHighlightedFindingId(fid)}
-                onCreateAnchoredFinding={(anchor) => setPendingFindingAnchor(anchor)}
-                onActionSuccess={async (msg) => {
-                  await refreshTaskDetail(taskState.task.id);
-                  showToast(msg);
-                }}
-                onErrorToast={showToast}
-              />
-            </aside>
+              {/* Right Inspector Panel: inline on wide screens, solid toggle drawer on narrow (<1100px) */}
+              {(!isNarrow || inspectorDrawerOpen) && (
+                <aside
+                  className={`right-inspector ${isNarrow ? 'drawer-open' : ''}`}
+                  style={{ width: isNarrow ? 340 : rightWidth }}
+                >
+                  {isNarrow && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '8px 14px',
+                        borderBottom: '1px solid var(--border)',
+                        background: 'var(--bg-elevated)',
+                      }}
+                    >
+                      <strong style={{ fontSize: 13 }}>图件备注与公式</strong>
+                      <button
+                        type="button"
+                        className="btn btn-icon btn-ghost"
+                        onClick={() => setInspectorDrawerOpen(false)}
+                      >
+                        <X size={15} />
+                      </button>
+                    </div>
+                  )}
+                  <InspectorPanel
+                    taskId={taskState.task.id}
+                    snapshotId={taskState.task.review_snapshot_id}
+                    artifact={currentArtifact}
+                    revision={currentRevision}
+                    selectedObjectId={selectedObjectId}
+                    highlightedFindingId={highlightedFindingId}
+                    currentFindings={currentFindings}
+                    historicalFindings={historicalFindings}
+                    artifactChecks={artifactChecks}
+                    onSelectObject={(oid) => {
+                      setSelectedObjectId(oid);
+                      persistUi({ selected_object_id: oid });
+                    }}
+                    onSelectRevision={(revId) => {
+                      setSelectedRevisionId(revId);
+                      persistUi({ revision_id: revId });
+                    }}
+                    onSelectFinding={(fid) => setHighlightedFindingId(fid)}
+                    onCreateAnchoredFinding={(anchor) => setPendingFindingAnchor(anchor)}
+                    onActionSuccess={async (msg) => {
+                      await refreshTaskDetail(taskState.task.id);
+                      showToast(msg);
+                    }}
+                    onErrorToast={showToast}
+                  />
+                </aside>
+              )}
+            </div>
           </div>
         ) : (
           <div className="page-container">

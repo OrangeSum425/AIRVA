@@ -208,9 +208,19 @@ def test_t16_path_conflicts_non_git_and_archive_protection(real_env):
     p3 = client.post("/api/projects", headers=headers, json={"name": "同根目录", "authorized_root": str(parent_dir)}).json()["project"]
     assert any(c["kind"] == "same_root" for c in p3["path_conflicts"])
 
-    # Archive project with an awaiting_decision dispatch -> blocked 409; files untouched
+    # Archive project with an active pending approval -> blocked 409; files untouched
     t1 = client.post(f"/api/projects/{p1['id']}/tasks", headers=headers, json={"title": "活动任务"}).json()
-    client.post(f"/api/tasks/{t1['task']['id']}/dispatch", headers=headers, json={"goal_text": "分开报告测试", "scenario": "branch_decision"})
+    client.post(
+        "/api/approvals",
+        headers=headers,
+        json={
+            "project_id": p1["id"],
+            "task_id": t1["task"]["id"],
+            "category": "scientific_ruling",
+            "title": "待确认口径",
+            "summary": "归档保护测试",
+        },
+    )
     arch_blocked = client.patch(f"/api/projects/{p1['id']}", headers=headers, json={"is_archived": True})
     assert arch_blocked.status_code == 409
     assert parent_dir.exists()
@@ -362,7 +372,9 @@ def test_t28_real_stdio_codex_and_acp_protocol_lifecycles(tmp_path: Path):
         permission_decision="deny",
     )
     assert codex_trace["handshake"]["serverInfo"]["name"] == "mock-codex"
-    assert codex_trace["turn"]["permission_decision"] == "deny"
+    assert codex_trace["initialized_sent"] is True
+    assert codex_trace["thread_id"] == "thr_stub_001"
+    assert codex_trace["turn_completed_event"]["params"]["permission_decision"] == "deny"
     assert codex_trace["resumed"]["resumed"] is True
     assert codex_trace["cancel"]["cancelled"] is True
     # Verify CoT keys were stripped completely!
@@ -438,7 +450,7 @@ def test_t29_to_t33_main_window_dispatch_suite(demo_env):
         headers=headers,
         json={"goal_text": "请 DeepSeek 复核", "pinned_agent_id": "deepseek"},
     ).json()["state"]
-    assert d31_unavail["status"] == "failed"
+    assert d31_unavail["status"] == "blocked_unavailable"
     assert d31_unavail["final_summary"]["no_silent_swap"] is True
 
     d31_direct = client.post(

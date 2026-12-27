@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, CheckCircle2, Copy, Inbox, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
+import { Check, CheckCircle2, Clock, Copy, Inbox, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
 import { api } from '../api/client';
 import { getDesktopBridge } from '../api/desktopBridge';
 import type { ApprovalItem, ProjectSummary } from '../types/workbench';
@@ -10,6 +10,20 @@ interface InboxViewProps {
   onChanged: () => Promise<void>;
   onToast: (msg: string) => void;
 }
+
+const OPTION_LABELS: Record<string, string> = {
+  split_report: '分开报告（保留独立分母）',
+  merge_report: '合并报告',
+  request_more_evidence: '要求补充证据',
+  defer: '暂缓决定',
+  reopen: '重新打开',
+  adopt_with_reason: '说明理由并采纳',
+  reject_and_rework: '退回重做',
+  allow_release: '同意按此口径发布',
+  hold_release: '暂缓发布',
+  allow_once: '仅允许本次',
+  reject: '拒绝',
+};
 
 export function InboxView({
   projects,
@@ -34,7 +48,7 @@ export function InboxView({
         const keep = res.items.find((x) => x.id === selectedId);
         const nextId = keep ? keep.id : res.items[0].id;
         setSelectedId(nextId);
-      } else {
+      } else if (!initialSelectedId) {
         setSelectedId(null);
         setDetail(null);
       }
@@ -79,7 +93,7 @@ export function InboxView({
       if (detail.category === 'execution_permission') {
         await api.decideExecutionPermission(detail.run_id || 'run_inbox', detail.id, {
           decision: choice === 'reject' ? 'reject' : 'allow_once',
-          reason: reason.trim() || `审批中心决定：${choice}`,
+          reason: reason.trim() || `审批中心决定：${OPTION_LABELS[choice] || choice}`,
           expected_version: detail.version,
           expected_project_id: detail.project_id,
           expected_session_id: detail.session_id || undefined,
@@ -87,7 +101,7 @@ export function InboxView({
       } else {
         await api.decideInboxItem(detail.id, {
           decision_choice: choice,
-          reason: reason.trim() || `审批中心决定：${choice}`,
+          reason: reason.trim() || `审批中心决定：${OPTION_LABELS[choice] || choice}`,
           expected_version: detail.version,
           expected_project_id: detail.project_id,
         });
@@ -99,17 +113,23 @@ export function InboxView({
         const updated = await api.getInboxDetail(selectedId).catch(() => null);
         if (updated) setDetail(updated.approval);
       }
-      onToast(
-        detail.category === 'release_decision'
-          ? '已记录发布决定（不会自动改写本地文件或 PPT）'
-          : detail.category === 'execution_permission'
-          ? choice === 'reject'
+      if (choice === 'defer') {
+        onToast('已暂缓该审批，仍保留在“待处理”列表中可随时继续');
+      } else if (choice === 'reopen') {
+        onToast('已重新打开该审批');
+      } else if (detail.category === 'release_decision') {
+        onToast('已记录发布决定（不会自动改写本地文件或 PPT）');
+      } else if (detail.category === 'execution_permission') {
+        onToast(
+          choice === 'reject'
             ? '已拒绝该次执行请求'
-            : '已仅允许本次执行（不授予全局权限）'
-          : '已记录科研裁决结果'
-      );
+            : '已记录仅允许本次执行（等待执行器回执，不授予全局权限）'
+        );
+      } else {
+        onToast('已记录科研裁决结果');
+      }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '提交决定失败（可能已在另一窗口处理）');
+      onToast(err instanceof Error ? err.message : '提交决定失败（可能已在另一窗口处理或已过期）');
       await loadList(statusFilter, projectFilter);
     } finally {
       setBusy(false);
@@ -121,6 +141,10 @@ export function InboxView({
     if (cat === 'scientific_ruling') return 'pill-accent';
     return 'pill-pass';
   };
+
+  const canDecide = detail
+    ? (detail.can_decide ?? (detail.status === 'pending' || detail.status === 'deferred'))
+    : false;
 
   return (
     <div className="split-view" data-testid="inbox-view">
@@ -180,7 +204,10 @@ export function InboxView({
                 onClick={() => setSelectedId(item.id)}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                  <span className={`pill ${categoryPillClass(item.category)}`}>{item.category_label}</span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <span className={`pill ${categoryPillClass(item.category)}`}>{item.category_label}</span>
+                    {item.status === 'deferred' && <span className="pill">已暂缓</span>}
+                  </div>
                   <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{item.project_name}</span>
                 </div>
                 <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text-primary)' }}>
@@ -202,20 +229,28 @@ export function InboxView({
             在左侧选择一项审批或裁决以查看详情。
           </div>
         ) : (
-          <div style={{ maxWidth: 740, display: 'flex', flexDirection: 'column', gap: 16 }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ maxWidth: 740, display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <span className={`pill ${categoryPillClass(detail.category)}`}>
                   {detail.category_label}
                 </span>
-                <span className={`pill ${detail.status === 'pending' ? 'pill-warn' : 'pill-pass'}`}>
+                <span
+                  className={`pill ${
+                    detail.status === 'pending' || detail.status === 'deferred'
+                      ? 'pill-warn'
+                      : detail.status === 'expired' || detail.status === 'rejected'
+                      ? 'pill-fail'
+                      : 'pill-pass'
+                  }`}
+                >
                   {detail.status_label}
                 </span>
                 <span className="pill">{detail.project_name}</span>
               </div>
-              <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700 }}>{detail.title}</h2>
+              <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700 }}>{detail.title}</h2>
               {detail.summary && (
-                <div style={{ fontSize: 14.5, color: 'var(--text-secondary)', lineHeight: 1.65 }}>
+                <div style={{ fontSize: 14, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
                   {detail.summary}
                 </div>
               )}
@@ -224,7 +259,7 @@ export function InboxView({
             {/* Category Safety Boundary Notice (T24) */}
             <div
               style={{
-                padding: '10px 13px',
+                padding: '9px 12px',
                 borderRadius: 'var(--radius-sm)',
                 background: 'var(--bg-elevated)',
                 border: '1px solid var(--border)',
@@ -239,27 +274,27 @@ export function InboxView({
                 <>
                   <ShieldAlert size={15} style={{ color: 'var(--warn-fg)', flexShrink: 0 }} />
                   <span>
-                    <strong>执行授权边界：</strong>经专用运行权限接口提交，仅允许本次操作，不授予全局权限；不会自动替你做出科研裁决。
+                    <strong>执行授权边界：</strong>经专用运行权限接口提交，仅允许本次操作，不授予全局权限；审批通过仅记录放行，实际执行结果由执行回执单独记录。
                   </span>
                 </>
               ) : detail.category === 'release_decision' ? (
                 <>
                   <ShieldCheck size={15} style={{ color: 'var(--pass-fg)', flexShrink: 0 }} />
                   <span>
-                    <strong>发布决定边界：</strong>此处仅记录是否允许归档/汇报口径，不会自动修改本地文件或 PPT 演示文稿。
+                    <strong>发布决定边界：</strong>此处仅记录归档/汇报口径，不会自动修改本地文件或 PPT 演示文稿。
                   </span>
                 </>
               ) : (
                 <>
                   <ShieldCheck size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
                   <span>
-                    <strong>科研裁决边界：</strong>针对分歧或例外放行的显式研究者裁决，会完整留痕并关联证据版本。
+                    <strong>科研裁决边界：</strong>显式研究者裁决会完整留痕并触发后续汇总或补证步骤；暂缓后仍保留在待处理列表中可随时恢复。
                   </span>
                 </>
               )}
             </div>
 
-            {/* Context Key-Value Card */}
+            {/* Primary Context Key-Value Card */}
             <div className="detail-kv-grid">
               <span className="detail-kv-label">所属项目</span>
               <span>{detail.project_name}</span>
@@ -291,32 +326,45 @@ export function InboxView({
               <span>{detail.expected_side_effects || '无额外副作用'}</span>
             </div>
 
-            {/* Evidence Comparison Context if present */}
-            {detail.evidence_context && Object.keys(detail.evidence_context).length > 0 && (
-              <div className="card">
-                <strong style={{ fontSize: 13.5 }}>关联证据与差异对照</strong>
-                <pre
-                  className="mono"
-                  style={{
-                    margin: 0,
-                    fontSize: 12,
-                    whiteSpace: 'pre-wrap',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  {JSON.stringify(detail.evidence_context, null, 2)}
-                </pre>
+            {/* Action Controls or Read-Only Resolution / Expired State */}
+            {detail.status === 'expired' ? (
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--fail-bg)',
+                  border: '1px solid var(--fail-border)',
+                  color: 'var(--fail-fg)',
+                  fontSize: 13,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                }}
+              >
+                <Clock size={15} />
+                <span>该审批已超过有效期，已锁定为只读状态，不可再操作。</span>
               </div>
-            )}
-
-            {/* Action Controls or Resolution Summary */}
-            {detail.status === 'pending' ? (
+            ) : canDecide ? (
               <div className="card">
-                <strong style={{ fontSize: 14 }}>做出决定</strong>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <strong style={{ fontSize: 14 }}>
+                    {detail.status === 'deferred' ? '继续完成此前暂缓的决定' : '做出决定'}
+                  </strong>
+                  {detail.status === 'deferred' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={busy}
+                      onClick={() => void handleDecision('reopen')}
+                    >
+                      恢复为待处理
+                    </button>
+                  )}
+                </div>
                 <textarea
                   className="textarea-clean"
-                  style={{ minHeight: 46 }}
-                  placeholder="可选：填写批准、拒绝或例外放行理由（将写入审计留痕）…"
+                  style={{ minHeight: 44 }}
+                  placeholder="可选：填写批准、拒绝或裁决理由（将写入审计留痕）…"
                   value={reason}
                   onChange={(e) => setReason(e.target.value)}
                 />
@@ -353,7 +401,7 @@ export function InboxView({
                         disabled={busy}
                         onClick={() => void handleDecision(opt)}
                       >
-                        {opt}
+                        {OPTION_LABELS[opt] || opt}
                       </button>
                     ))
                   )}
@@ -363,7 +411,7 @@ export function InboxView({
               <div className="card">
                 <strong style={{ fontSize: 14 }}>已处理留痕</strong>
                 <div style={{ fontSize: 13.5 }}>
-                  决定：<strong>{detail.decision_choice}</strong> · 处理人：{detail.decided_by || 'human'} · 时间：{detail.decided_at?.slice(0, 19)}
+                  决定：<strong>{OPTION_LABELS[detail.decision_choice || ''] || detail.decision_choice}</strong> · 处理人：{detail.decided_by || 'human'} · 时间：{detail.decided_at?.slice(0, 19)}
                 </div>
                 {detail.decision_reason && (
                   <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
@@ -381,11 +429,48 @@ export function InboxView({
                       color: 'var(--text-secondary)',
                     }}
                   >
-                    <strong>实际执行结果：</strong>
+                    <strong>
+                      {detail.execution_result.executed === false
+                        ? '放行状态（等待执行器回执）：'
+                        : '实际执行回执：'}
+                    </strong>
                     {String(detail.execution_result.note || JSON.stringify(detail.execution_result))}
                   </div>
                 )}
               </div>
+            )}
+
+            {/* Decision History Trail (e.g. defer -> split_report) */}
+            {detail.decision_history && detail.decision_history.length > 0 && (
+              <details className="quiet-disclosure">
+                <summary>操作历史（{detail.decision_history.length} 条）</summary>
+                <div className="quiet-disclosure-body" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {detail.decision_history.map((h, i) => (
+                    <div key={i} style={{ fontSize: 12 }}>
+                      {h.at?.slice(0, 19)} · <strong>{OPTION_LABELS[h.choice] || h.choice}</strong>
+                      {h.reason ? ` — ${h.reason}` : ''}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+
+            {/* Raw Evidence JSON Folded by Default (Codex §4) */}
+            {detail.evidence_context && Object.keys(detail.evidence_context).length > 0 && (
+              <details className="quiet-disclosure" data-testid="inbox-evidence-json-disclosure">
+                <summary>查看关联证据与差异对照（原始 JSON）</summary>
+                <pre
+                  className="mono quiet-disclosure-body"
+                  style={{
+                    margin: 0,
+                    fontSize: 11.5,
+                    whiteSpace: 'pre-wrap',
+                    overflowX: 'auto',
+                  }}
+                >
+                  {JSON.stringify(detail.evidence_context, null, 2)}
+                </pre>
+              </details>
             )}
 
             {/* Technical details hidden behind disclosure */}

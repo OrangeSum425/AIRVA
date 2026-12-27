@@ -1,23 +1,30 @@
 """Real Stdio JSON-RPC 2.0 Client for Codex App Server and ACP Clients (Section 6.2 & T28).
 
-Launches explicitly configured executables strictly with shell=False, controlled minimal env,
-and clean process teardown. Supports:
-- Codex App Server protocol: initialize, thread/start, thread/resume, turn/start, turn/interrupt, approval response
-- ACP protocol (Antigravity / DeepSeek Harness / Kimi Code): initialize, session/new, session/resume,
-  session/load, session/prompt, session/request_permission, session/cancel
+Protocol alignment (Codex Review §3D):
+- Official Codex App Server JSON-RPC 2.0:
+  1. `initialize` request -> response
+  2. `initialized` client notification (no `id`)
+  3. `thread/start` -> parses nested `thread.id` (falling back to `threadId`) & captures `thread/started`
+  4. `turn/start` -> passes structured `input: [{"type": "text", "text": ...}]`, handles server-initiated
+     approval requests (`item/commandExecution/requestApproval` / `approval/request`), and collects async
+     `turn/started`, `item/started`, `item/completed`, `turn/completed` notifications
+  5. `thread/resume` & `turn/interrupt`
+- Official ACP (Antigravity / DeepSeek Harness / Kimi Code):
+  `initialize`, `session/new`, `session/prompt`, `session/request_permission`, `session/resume`, `session/cancel`
 
-Never uses shell interpolation, never stores raw chain-of-thought fields, and resets verified
-capability flags when binary version changes.
+Strictly uses `shell=False`, sanitized minimal environment, zero CoT retention, and clean teardown.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ..security import sanitize_payload
@@ -32,7 +39,7 @@ class StdioRPCError(RuntimeError):
 
 @dataclass
 class RPCTraceRecord:
-    protocol: str  # 'codex_app_server' | 'acp'
+    protocol: str
     program_version: str
     handshake_ok: bool
     capabilities: dict[str, Any] = field(default_factory=dict)
@@ -41,7 +48,7 @@ class RPCTraceRecord:
 
 
 class StdioJSONRPCClient:
-    """Line-delimited JSON-RPC 2.0 over stdio with clean cancellation and zero CoT retention."""
+    """Line-delimited JSON-RPC 2.0 over stdio with notifications, approvals, and zero CoT retention."""
 
     def __init__(
         self,
@@ -63,7 +70,6 @@ class StdioJSONRPCClient:
         self.notifications: list[dict[str, Any]] = []
         self.permission_requests: list[dict[str, Any]] = []
 
-        # Minimal sanitized environment (strips unrelated secrets by default)
         allowed_keys = {"PATH", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "PYTHONUTF8", "COMSPEC"}
         env = {k: v for k, v in os.environ.items() if k in allowed_keys}
         if extra_env:
@@ -82,7 +88,52 @@ class StdioJSONRPCClient:
             env=env,
         )
 
-    def request(self, method: str, params: dict[str, Any] | None = None, *, auto_permission_decision: str | None = None) -> dict[str, Any]:
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        """Send a JSON-RPC 2.0 notification (explicitly omitting `id`)."""
+        if not self.proc.stdin:
+            raise StdioRPCError("子进程 stdin 管道不可用")
+        with self._lock:
+            msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+            if params is not None:
+                msg["params"] = params
+            self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+
+    def _read_message(self) -> dict[str, Any]:
+        if not self.proc.stdout:
+            raise StdioRPCError("子进程 stdout 管道不可用")
+        line = self.proc.stdout.readline()
+        if not line:
+            rc = self.proc.poll()
+            err_txt = ""
+            if self.proc.stderr:
+                try:
+                    err_txt = self.proc.stderr.read()[:240]
+                except Exception:
+                    pass
+            raise StdioRPCError(f"运行时进程意外退出 (exit={rc}): {err_txt}")
+        return json.loads(line.strip())
+
+    def _handle_server_request(self, parsed: dict[str, Any], auto_permission_decision: str | None) -> None:
+        req_clean = sanitize_payload(parsed)
+        self.permission_requests.append(req_clean)
+        decision = auto_permission_decision or "deny"
+        reply = {
+            "jsonrpc": "2.0",
+            "id": parsed["id"],
+            "result": {"decision": decision, "outcome": "approved" if decision == "allow" else "denied"},
+        }
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(reply, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+
+    def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        auto_permission_decision: str | None = None,
+    ) -> dict[str, Any]:
         """Send JSON-RPC request and wait for matching response, capturing sanitized notifications."""
         if not self.proc.stdin or not self.proc.stdout:
             raise StdioRPCError("子进程 stdio 管道不可用")
@@ -96,40 +147,15 @@ class StdioJSONRPCClient:
 
             deadline = time.time() + self.timeout_s
             while time.time() < deadline:
-                line = self.proc.stdout.readline()
-                if not line:
-                    rc = self.proc.poll()
-                    err_txt = ""
-                    if self.proc.stderr:
-                        try:
-                            err_txt = self.proc.stderr.read()[:240]
-                        except Exception:
-                            pass
-                    raise StdioRPCError(f"运行时进程意外退出 (exit={rc}): {err_txt}")
-
-                line = line.strip()
-                if not line:
-                    continue
                 try:
-                    parsed = json.loads(line)
+                    parsed = self._read_message()
                 except json.JSONDecodeError:
                     continue
 
-                # Server-initiated permission request (e.g., session/request_permission or approval/request)
                 if "method" in parsed and "id" in parsed and parsed.get("id") != req_id:
-                    req_clean = sanitize_payload(parsed)
-                    self.permission_requests.append(req_clean)
-                    decision = auto_permission_decision or "deny"
-                    reply = {
-                        "jsonrpc": "2.0",
-                        "id": parsed["id"],
-                        "result": {"decision": decision, "outcome": "approved" if decision == "allow" else "denied"},
-                    }
-                    self.proc.stdin.write(json.dumps(reply, ensure_ascii=False) + "\n")
-                    self.proc.stdin.flush()
+                    self._handle_server_request(parsed, auto_permission_decision)
                     continue
 
-                # Notification (no id)
                 if "method" in parsed and "id" not in parsed:
                     self.notifications.append(sanitize_payload(parsed))
                     continue
@@ -145,6 +171,36 @@ class StdioJSONRPCClient:
                     return sanitize_payload(parsed.get("result") or {})
 
             raise StdioRPCError(f"等待方法 '{method}' 响应超时 ({self.timeout_s}s)")
+
+    def wait_for_notification(
+        self,
+        target_method: str,
+        *,
+        auto_permission_decision: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Pump stdout until an async notification matching `target_method` arrives (e.g., `turn/completed`)."""
+        # Check if already buffered during request()
+        for n in self.notifications:
+            if n.get("method") == target_method:
+                return n
+
+        deadline = time.time() + (timeout_s if timeout_s is not None else self.timeout_s)
+        with self._lock:
+            while time.time() < deadline:
+                try:
+                    parsed = self._read_message()
+                except json.JSONDecodeError:
+                    continue
+                if "method" in parsed and "id" in parsed:
+                    self._handle_server_request(parsed, auto_permission_decision)
+                    continue
+                if "method" in parsed and "id" not in parsed:
+                    clean = sanitize_payload(parsed)
+                    self.notifications.append(clean)
+                    if clean.get("method") == target_method:
+                        return clean
+        raise StdioRPCError(f"等待异步通知 '{target_method}' 超时")
 
     def close(self) -> None:
         if self.proc.poll() is None:
@@ -166,24 +222,53 @@ def run_codex_app_server_lifecycle(
     reasoning_effort: str = "high",
     permission_decision: str = "deny",
 ) -> dict[str, Any]:
-    """Execute full Codex App Server JSON-RPC handshake, thread/turn, permission, cancel & resume test."""
+    """Execute official Codex App Server JSON-RPC 2.0 lifecycle:
+    initialize -> initialized notification -> thread/start (thread.id) ->
+    turn/start (structured input array + async turn/completed) -> thread/resume -> turn/interrupt.
+    """
     client = StdioJSONRPCClient(argv, cwd=cwd)
     try:
         init = client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
-        thread = client.request("thread/start", {"cwd": cwd, "model": model_id, "reasoning_effort": reasoning_effort})
-        thread_id = thread.get("threadId", "")
+        # Official protocol requires client `initialized` notification before thread/start!
+        client.notify("initialized", {})
+
+        thread = client.request(
+            "thread/start",
+            {"cwd": cwd, "model": model_id, "reasoning_effort": reasoning_effort},
+        )
+        # Support official nested `thread.id` (preferred) while preserving fallback if older server uses `threadId`
+        nested_thread = thread.get("thread") if isinstance(thread.get("thread"), dict) else {}
+        thread_id = str(nested_thread.get("id") or thread.get("threadId") or "")
+        if not thread_id:
+            raise StdioRPCError("thread/start 返回结果缺少 thread.id")
+
         turn = client.request(
             "turn/start",
-            {"threadId": thread_id, "input": prompt, "model": model_id, "reasoning_effort": reasoning_effort},
+            {
+                "threadId": thread_id,
+                "input": [{"type": "text", "text": prompt}],
+                "model": model_id,
+                "reasoning_effort": reasoning_effort,
+            },
             auto_permission_decision=permission_decision,
         )
+        # Wait for async `turn/completed` notification
+        completed_evt = client.wait_for_notification(
+            "turn/completed", auto_permission_decision=permission_decision, timeout_s=5.0
+        )
+        turn_obj = turn.get("turn") if isinstance(turn.get("turn"), dict) else {}
+        turn_id = str(turn_obj.get("id") or turn.get("turnId") or (completed_evt.get("params") or {}).get("turnId") or "")
+
         resumed = client.request("thread/resume", {"threadId": thread_id})
-        cancel_res = client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn.get("turnId", "")})
+        cancel_res = client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
         return {
             "protocol": "codex_app_server",
             "handshake": init,
+            "initialized_sent": True,
             "thread_id": thread_id,
+            "turn_id": turn_id,
             "turn": turn,
+            "turn_completed_event": completed_evt,
             "resumed": resumed,
             "cancel": cancel_res,
             "permission_requests": client.permission_requests,
@@ -198,7 +283,7 @@ def run_acp_lifecycle(
     *,
     cwd: str,
     prompt: str,
-    model_id: str = "gemini-neon",
+    model_id: str = "gemini-4-neon",
     reasoning_effort: str = "high",
     permission_decision: str = "deny",
 ) -> dict[str, Any]:
@@ -207,7 +292,7 @@ def run_acp_lifecycle(
     try:
         init = client.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "MIRA", "version": "0.2.0"}})
         sess = client.request("session/new", {"cwd": cwd, "model": model_id, "thinking_level": reasoning_effort})
-        sid = sess.get("sessionId", "")
+        sid = str(sess.get("sessionId") or "")
         turn = client.request(
             "session/prompt",
             {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
@@ -227,3 +312,80 @@ def run_acp_lifecycle(
         }
     finally:
         client.close()
+
+
+def probe_stdio_readiness_stages(
+    executable: str,
+    args: list[str],
+    *,
+    protocol: str,
+    cwd: str | None = None,
+) -> dict[str, Any]:
+    """Honestly separate the 4 live readiness stages requested in Codex Review §3D:
+    1. path_detected      - resolved on current process PATH or explicit absolute path
+    2. desktop_launchable - `--version` executes cleanly (records stderr warnings separately)
+    3. handshake_verified - actual JSON-RPC `initialize` (+ `initialized` for Codex) succeeds
+    4. real_task_verified - remains False until a real isolated task turn completes
+    """
+    stages: dict[str, Any] = {
+        "executable": executable,
+        "resolved_path": None,
+        "path_detected": False,
+        "desktop_launchable": False,
+        "version_output": None,
+        "stderr_warnings": None,
+        "handshake_verified": False,
+        "handshake_info": None,
+        "real_task_verified": False,
+        "error": None,
+    }
+    if not executable.strip():
+        stages["error"] = "未配置可执行程序路径"
+        return stages
+
+    resolved = (
+        executable
+        if Path(executable).is_absolute() and Path(executable).exists()
+        else shutil.which(executable)
+    )
+    if not resolved:
+        stages["error"] = f"当前进程环境中未找到 '{executable}'"
+        return stages
+
+    stages["resolved_path"] = resolved
+    stages["path_detected"] = True
+
+    try:
+        vproc = subprocess.run(
+            [resolved, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            shell=False,
+            cwd=cwd or None,
+        )
+        stages["desktop_launchable"] = vproc.returncode == 0
+        stages["version_output"] = (vproc.stdout or "").strip()[:160] or None
+        stages["stderr_warnings"] = (vproc.stderr or "").strip()[:240] or None
+    except Exception as exc:
+        stages["error"] = f"--version 执行失败: {exc}"
+        return stages
+
+    # Attempt real JSON-RPC handshake only
+    client = None
+    try:
+        client = StdioJSONRPCClient([resolved, *args], cwd=cwd, timeout_s=6.0)
+        if protocol == "codex_app_server":
+            init = client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
+            client.notify("initialized", {})
+        else:
+            init = client.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "MIRA", "version": "0.2.0"}})
+        stages["handshake_verified"] = True
+        stages["handshake_info"] = init
+    except Exception as exc:
+        stages["error"] = f"JSON-RPC 握手未通过: {exc}"
+    finally:
+        if client is not None:
+            client.close()
+
+    return stages

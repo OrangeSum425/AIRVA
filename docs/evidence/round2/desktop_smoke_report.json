@@ -31,8 +31,9 @@
         "hasDelivery": true,
         "hasComposerModel": true,
         "hasKatex": true,
-        "hasZeroCounts": true,
-        "hasAutoFix": true
+        "noHypeWord": true,
+        "traceCollapsed": true,
+        "noDupPillInDelivery": true
       }
     },
     {
@@ -50,7 +51,8 @@
       "detail": {
         "hasInbox": true,
         "hasDetail": true,
-        "hasBoundaryNotice": true
+        "hasBoundaryNotice": true,
+        "rawJsonCollapsed": true
       }
     },
     {
@@ -87,24 +89,38 @@
       "ok": true,
       "detail": {
         "width": 946,
+        "height": 663,
         "railHidden": true,
-        "noHorizOverflow": true
+        "inspectorCollapsed": true,
+        "hasInspectorToggleBtn": true,
+        "noHorizOverflow": true,
+        "imgTop": 246,
+        "imgWidth": 551,
+        "imgVisibleHeight": 358,
+        "imgBottomFitsViewport": true
+      }
+    },
+    {
+      "name": "R2_09_notification_deeplink",
+      "ok": true,
+      "detail": {
+        "navigatedToInbox": true
       }
     }
   ],
   "screenshots": [
-    "E:\\MIRA_TreeSmoke\\caps\\01_clean_cold_start_dark.png",
-    "E:\\MIRA_TreeSmoke\\caps\\02_overview_dark.png",
-    "E:\\MIRA_TreeSmoke\\caps\\03_main_dispatch_dark.png",
-    "E:\\MIRA_TreeSmoke\\caps\\03b_main_dispatch_tree_dark.png",
-    "E:\\MIRA_TreeSmoke\\caps\\04_inbox_approval_dark.png",
-    "E:\\MIRA_TreeSmoke\\caps\\05_results_figure_dark.png",
-    "E:\\MIRA_TreeSmoke\\caps\\06_records_impact_dark.png",
-    "E:\\MIRA_TreeSmoke\\caps\\07_overview_light.png",
-    "E:\\MIRA_TreeSmoke\\caps\\08_main_dispatch_light.png",
-    "E:\\MIRA_TreeSmoke\\caps\\09_inbox_approval_light.png",
-    "E:\\MIRA_TreeSmoke\\caps\\10_results_figure_light.png",
-    "E:\\MIRA_TreeSmoke\\caps\\11_narrow_960_dark.png"
+    "E:\\MIRA_CleanVerify\\Captures\\01_clean_cold_start_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\02_overview_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\03_main_dispatch_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\03b_main_dispatch_tree_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\04_inbox_approval_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\05_results_figure_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\06_records_impact_dark.png",
+    "E:\\MIRA_CleanVerify\\Captures\\07_overview_light.png",
+    "E:\\MIRA_CleanVerify\\Captures\\08_main_dispatch_light.png",
+    "E:\\MIRA_CleanVerify\\Captures\\09_inbox_approval_light.png",
+    "E:\\MIRA_CleanVerify\\Captures\\10_results_figure_light.png",
+    "E:\\MIRA_CleanVerify\\Captures\\11_narrow_960_dark.png"
   ],
   "errors": []
 }

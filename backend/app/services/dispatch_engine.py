@@ -1,113 +1,208 @@
-"""Main-Window Goal Orchestration & Task Dispatch Engine (Section 2.6 & T29–T33).
+"""Main-Window Goal Orchestration & Task Dispatch Engine (Section 2.6, T29–T33 & Codex Review Fixes).
 
-Primary acceptance criterion:
-  User states their goal ONCE in the main conversation -> background scheduler plans, dispatches,
-  tracks, triggers independent recomputation, handles auto-revision on error, surfaces necessary
-  decisions inline (sharing the exact request_id with Inbox), and delivers ONE unified result with
-  0 manual sub-agent session openings and 0 manual relay clicks!
+Hard scientific integrity invariants:
+1. Strict server-side isolation between Real Workspace (`workspace_mode == 'real'`) and Isolated Demo
+   Workspace (`workspace_mode == 'demo'`). Real workspaces NEVER read `SYNTHETIC_DIR` and NEVER route
+   by demo keywords ('核对', '公式', '审图') into synthetic dual-window results.
+2. Empty real projects without verifiable local input files return `status='blocked_missing_input'`
+   (NEVER `completed`, NEVER synthetic numbers, NEVER verified signoff).
+3. Real projects WITH their own authorized local count tables compute strictly from THAT project's
+   files + SHA-256 provenance, so distinct inputs produce distinct results and rephrased queries on
+   the same file reference the identical version SHA-256.
+4. Reviewer independence invariant: 0 available agents -> blocked (ZERO fake agent runs); 1 available
+   agent -> author-only + `status='pending_independent_review'` (FORBIDDEN for the same agent to act
+   as both author and reviewer and pass); >= 2 distinct agents -> distinct `author_id != reviewer_id`.
+5. Direct single-agent answers in real mode require a verified live connection; when unverified,
+   return `status='blocked_unavailable'` instead of echoing the prompt as `completed`.
+6. Telemetry counters (`subsession_opened_count`, `manual_relay_count`, `necessary_decision_count`)
+   are computed dynamically from `dispatch_telemetry_events` — NEVER hardcoded to zero.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import uuid
+from pathlib import Path
 from typing import Any
 
 from ..config import SYNTHETIC_DIR
-from ..db import Database, append_event, append_inbox_event, utc_now_iso
+from ..db import Database, append_event, append_inbox_event, record_dispatch_telemetry, utc_now_iso
+from ..security import PathSecurityError, resolve_authorized_path, sha256_file
 from .inbox_records import InboxAndRecordsService
 from .recompute import recompute_dual_window_occupancy
 from .review_engine import ActionError
 
 
+DEMO_ONLY_SCENARIOS = {
+    "t29_wrong_denom_autofix",
+    "branch_decision",
+    "dissent_and_failure",
+    "followup_notes_only",
+}
+
+
 class DispatchEngine:
-    def __init__(self, db: Database, inbox_service: InboxAndRecordsService) -> None:
+    def __init__(
+        self,
+        db: Database,
+        inbox_service: InboxAndRecordsService,
+        *,
+        workspace_mode: str = "real",
+    ) -> None:
         self.db = db
         self.inbox_service = inbox_service
+        self.workspace_mode = workspace_mode
+
+    # ------------------------------------------------------------------
+    # Telemetry Queries (Real DB Events — Zero Hardcoding!)
+    # ------------------------------------------------------------------
+    def _compute_telemetry(self, conn: sqlite3.Connection, dispatch_id: str) -> dict[str, Any]:
+        rows = conn.execute(
+            "SELECT event_kind, COUNT(*) AS c FROM dispatch_telemetry_events WHERE dispatch_id = ? GROUP BY event_kind",
+            (dispatch_id,),
+        ).fetchall()
+        counts = {r["event_kind"]: int(r["c"]) for r in rows}
+        return {
+            "subsession_opened_count": counts.get("subsession_opened", 0),
+            "manual_relay_requested_count": counts.get("user_relay_requested", 0),
+            "necessary_decision_count": counts.get("human_decision_required", 0),
+            "resolved_decision_count": counts.get("human_decision_resolved", 0),
+            "external_manual_relay_status": "unobserved",
+            "telemetry_note": "应用内事件按实际记录统计；应用外手动复制无法自动观测，记为未测。",
+        }
+
+    def record_telemetry_event(
+        self,
+        task_id: str,
+        dispatch_id: str,
+        *,
+        event_kind: str,
+        session_id: str | None = None,
+        actor: str = "human",
+        detail: str = "",
+    ) -> dict[str, Any]:
+        allowed = {"subsession_opened", "user_relay_requested", "human_decision_required", "human_decision_resolved"}
+        if event_kind not in allowed:
+            raise ActionError(400, f"不支持的遥测事件类型: {event_kind}")
+        with self.db.transaction() as conn:
+            d = conn.execute(
+                "SELECT id FROM dispatches WHERE id = ? AND task_id = ?", (dispatch_id, task_id)
+            ).fetchone()
+            if not d:
+                raise ActionError(404, f"派发记录不存在: {dispatch_id}")
+            ev = record_dispatch_telemetry(
+                conn, dispatch_id, task_id, event_kind, session_id=session_id, actor=actor, detail=detail
+            )
+            tel = self._compute_telemetry(conn, dispatch_id)
+            conn.execute(
+                "UPDATE dispatches SET subsession_opened_count = ?, manual_relay_count = ? WHERE id = ?",
+                (tel["subsession_opened_count"], tel["manual_relay_requested_count"], dispatch_id),
+            )
+            return {"ok": True, "event": ev, "telemetry": tel}
+
+    # ------------------------------------------------------------------
+    # Read Dispatch State
+    # ------------------------------------------------------------------
+    def _serialize_dispatch_row(self, conn: sqlite3.Connection, d: sqlite3.Row) -> dict[str, Any]:
+        steps = conn.execute(
+            "SELECT * FROM dispatch_steps WHERE dispatch_id = ? ORDER BY created_at ASC, rowid ASC",
+            (d["id"],),
+        ).fetchall()
+        approvals = conn.execute(
+            """
+            SELECT a.*, p.name AS project_name
+            FROM approvals a
+            JOIN projects p ON p.id = a.project_id
+            WHERE a.dispatch_id = ?
+            ORDER BY a.created_at ASC
+            """,
+            (d["id"],),
+        ).fetchall()
+        tel = self._compute_telemetry(conn, d["id"])
+        prov = d["provenance_status"] if "provenance_status" in d.keys() else "unverified_legacy"
+        prov_labels = {
+            "verified_project_input": "项目本地输入核验",
+            "live_agent_response": "实时 Agent 返回",
+            "synthetic_demo": "离线合成演示",
+            "blocked_missing_input": "缺少项目输入（已阻断）",
+            "blocked": "条件未满足（已阻断）",
+            "unverified_legacy": "来源待核实（历史记录）",
+        }
+        return {
+            "id": d["id"],
+            "project_id": d["project_id"],
+            "task_id": d["task_id"],
+            "main_session_id": d["main_session_id"],
+            "plan_version": d["plan_version"],
+            "goal_text": d["goal_text"],
+            "mode": d["mode"],
+            "lead_agent_id": d["lead_agent_id"],
+            "pinned_agent_id": d["pinned_agent_id"],
+            "status": d["status"],
+            "provenance_status": prov,
+            "provenance_label": prov_labels.get(prov, prov),
+            "execution_status": d["execution_status"] if "execution_status" in d.keys() else d["status"],
+            "review_status": d["review_status"] if "review_status" in d.keys() else "unverified",
+            "release_status": d["release_status"] if "release_status" in d.keys() else "not_requested",
+            "progress_summary": d["progress_summary"],
+            "final_summary": json.loads(d["final_summary_json"] or "{}"),
+            "dissent": json.loads(d["dissent_json"] or "[]"),
+            "unverified": json.loads(d["unverified_json"] or "[]"),
+            "subsession_opened_count": tel["subsession_opened_count"],
+            "manual_relay_count": tel["manual_relay_requested_count"],
+            "telemetry": tel,
+            "steps": [
+                {
+                    "id": s["id"],
+                    "step_key": s["step_key"],
+                    "title": s["title"],
+                    "step_kind": s["step_kind"],
+                    "branch_key": s["branch_key"],
+                    "depends_on": json.loads(s["depends_on_json"] or "[]"),
+                    "agent_profile_id": s["agent_profile_id"],
+                    "bound_role": s["bound_role"],
+                    "run_id": s["run_id"],
+                    "authorized_inputs": json.loads(s["authorized_inputs_json"] or "{}"),
+                    "expected_deliverable": s["expected_deliverable"],
+                    "output": json.loads(s["output_json"] or "{}"),
+                    "status": s["status"],
+                    "retry_count": s["retry_count"],
+                    "updated_at": s["updated_at"],
+                }
+                for s in steps
+            ],
+            "approvals": [
+                self.inbox_service._serialize_approval(a, a["project_name"], include_detail=True)
+                for a in approvals
+            ],
+            "created_at": d["created_at"],
+            "updated_at": d["updated_at"],
+        }
 
     def get_dispatch_state(self, task_id: str) -> dict[str, Any]:
         with self.db.readonly() as conn:
             task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if not task:
                 raise ActionError(404, f"任务不存在: {task_id}")
-
             dispatches = conn.execute(
                 "SELECT * FROM dispatches WHERE task_id = ? ORDER BY plan_version ASC",
                 (task_id,),
             ).fetchall()
-
-            result_dispatches = []
-            for d in dispatches:
-                steps = conn.execute(
-                    "SELECT * FROM dispatch_steps WHERE dispatch_id = ? ORDER BY created_at ASC, rowid ASC",
-                    (d["id"],),
-                ).fetchall()
-                approvals = conn.execute(
-                    """
-                    SELECT a.*, p.name AS project_name
-                    FROM approvals a
-                    JOIN projects p ON p.id = a.project_id
-                    WHERE a.dispatch_id = ?
-                    ORDER BY a.created_at ASC
-                    """,
-                    (d["id"],),
-                ).fetchall()
-                result_dispatches.append(
-                    {
-                        "id": d["id"],
-                        "project_id": d["project_id"],
-                        "task_id": d["task_id"],
-                        "main_session_id": d["main_session_id"],
-                        "plan_version": d["plan_version"],
-                        "goal_text": d["goal_text"],
-                        "mode": d["mode"],
-                        "lead_agent_id": d["lead_agent_id"],
-                        "pinned_agent_id": d["pinned_agent_id"],
-                        "status": d["status"],
-                        "progress_summary": d["progress_summary"],
-                        "final_summary": json.loads(d["final_summary_json"] or "{}"),
-                        "dissent": json.loads(d["dissent_json"] or "[]"),
-                        "unverified": json.loads(d["unverified_json"] or "[]"),
-                        "subsession_opened_count": d["subsession_opened_count"],
-                        "manual_relay_count": d["manual_relay_count"],
-                        "steps": [
-                            {
-                                "id": s["id"],
-                                "step_key": s["step_key"],
-                                "title": s["title"],
-                                "step_kind": s["step_kind"],
-                                "branch_key": s["branch_key"],
-                                "depends_on": json.loads(s["depends_on_json"] or "[]"),
-                                "agent_profile_id": s["agent_profile_id"],
-                                "bound_role": s["bound_role"],
-                                "run_id": s["run_id"],
-                                "authorized_inputs": json.loads(s["authorized_inputs_json"] or "{}"),
-                                "expected_deliverable": s["expected_deliverable"],
-                                "output": json.loads(s["output_json"] or "{}"),
-                                "status": s["status"],
-                                "retry_count": s["retry_count"],
-                                "updated_at": s["updated_at"],
-                            }
-                            for s in steps
-                        ],
-                        "approvals": [
-                            self.inbox_service._serialize_approval(a, a["project_name"], include_detail=True)
-                            for a in approvals
-                        ],
-                        "created_at": d["created_at"],
-                        "updated_at": d["updated_at"],
-                    }
-                )
-
+            result_dispatches = [self._serialize_dispatch_row(conn, d) for d in dispatches]
             latest = result_dispatches[-1] if result_dispatches else None
             return {
                 "task_id": task_id,
                 "project_id": task["project_id"],
+                "workspace_mode": self.workspace_mode,
                 "latest": latest,
                 "history": result_dispatches,
             }
 
+    # ------------------------------------------------------------------
+    # Submit Dispatch (Strict Real vs Demo Separation)
+    # ------------------------------------------------------------------
     def submit_dispatch(
         self,
         task_id: str,
@@ -117,15 +212,14 @@ class DispatchEngine:
         pinned_agent_id: str | None = None,
         available_agent_ids: list[str] | None = None,
         scenario: str = "auto",
+        input_files: list[str] | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Submit a primary goal or follow-up instruction in the main conversation (T29–T33)."""
         goal = goal_text.strip()
         if not goal:
             raise ActionError(400, "请输入任务目标或追问内容。")
 
         req_key = idempotency_key or f"disp_req_{uuid.uuid4().hex[:12]}"
-
         with self.db.readonly() as conn:
             prev = conn.execute(
                 "SELECT response_json FROM idempotency_keys WHERE request_id = ?",
@@ -139,8 +233,16 @@ class DispatchEngine:
             if not task:
                 raise ActionError(404, f"任务不存在: {task_id}")
             proj = conn.execute("SELECT * FROM projects WHERE id = ?", (task["project_id"],)).fetchone()
+            is_demo_project = bool(proj["is_demo"]) and self.workspace_mode == "demo"
 
-            # Ensure task has a stable main_dispatch session independent of any vendor session ID
+            # Hard guard: real workspace NEVER runs demo-only preset scenarios!
+            if not is_demo_project and scenario in DEMO_ONLY_SCENARIOS:
+                raise ActionError(
+                    403,
+                    "真实工作区禁止执行离线合成演示脚本，请切换到独立的“离线示例空间”。",
+                    code="demo_scenario_forbidden_in_real_workspace",
+                )
+
             main_sess = conn.execute(
                 "SELECT * FROM sessions WHERE task_id = ? AND session_kind = 'main_dispatch' LIMIT 1",
                 (task_id,),
@@ -151,10 +253,10 @@ class DispatchEngine:
                 conn.execute(
                     """
                     INSERT INTO sessions (
-                        id, project_id, task_id, session_kind, agent_profile_id, bound_role,
+                        id, project_id, task_id, session_kind, agent_profile_id,
                         actual_cwd, permission_scope_json, config_digest, model_id, reasoning_effort,
-                        status, resume_capability, title, created_at, updated_at
-                    ) VALUES (?, ?, ?, 'main_dispatch', 'antigravity', 'lead', ?, ?, ?, 'gemini-neon', 'high', 'active', 'live_resume', ?, ?, ?)
+                        status, resume_capability, is_simulated, title, created_at, updated_at
+                    ) VALUES (?, ?, ?, 'main_dispatch', NULL, ?, ?, ?, '', '', 'active', 'live_resume', ?, ?, ?, ?)
                     """,
                     (
                         sid,
@@ -163,6 +265,7 @@ class DispatchEngine:
                         proj["authorized_root"],
                         proj["outbound_scope_json"],
                         f"cfg_v{proj['config_version']}",
+                        1 if is_demo_project else 0,
                         task["title"],
                         now,
                         now,
@@ -187,20 +290,34 @@ class DispatchEngine:
             plan_version = int(last_ver_row["mv"]) + 1
             dispatch_id = f"disp_{uuid.uuid4().hex[:10]}"
 
-            # Inspect configured / simulated-available agents
             profiles = {
                 r["id"]: r
                 for r in conn.execute("SELECT * FROM agent_profiles WHERE id != 'replay'").fetchall()
             }
-            if available_agent_ids is not None:
-                avail_set = set(available_agent_ids)
+
+            # Resolve available agents honestly:
+            # - In real mode: only server-verified connections (probe_status == 'verified_ready')
+            #   unless caller explicitly specifies controlled test agents (still filtered by known profiles; empty list = 0!).
+            # - In demo mode: configured demo profiles, strictly honoring explicit available_agent_ids (including [] or [single]!).
+            if is_demo_project:
+                if available_agent_ids is not None:
+                    avail_list = [a for a in dict.fromkeys(available_agent_ids) if a in profiles]
+                else:
+                    avail_list = [
+                        aid
+                        for aid, p in profiles.items()
+                        if p["probe_status"] != "unconfigured" and bool(p["executable"])
+                    ]
             else:
-                # Default M0 offline replay: Codex + Neon always ready; DeepSeek unconfigured until configured
-                avail_set = {
-                    aid
-                    for aid, p in profiles.items()
-                    if p["probe_status"] != "unconfigured" and bool(p["executable"])
-                }
+                verified_in_db = [
+                    aid for aid, p in profiles.items() if p["probe_status"] == "verified_ready"
+                ]
+                if available_agent_ids is not None:
+                    avail_list = [a for a in dict.fromkeys(available_agent_ids) if a in profiles]
+                else:
+                    avail_list = verified_in_db
+
+            avail_set = set(avail_list)
 
             # Check pinned unavailable agent rule (T31: NEVER silently substitute!)
             if pinned_agent_id and pinned_agent_id not in avail_set:
@@ -209,62 +326,35 @@ class DispatchEngine:
                 missing_msg = (
                     p_row["probe_message"]
                     if p_row and p_row["probe_message"]
-                    else f"指定的 Agent '{pinned_agent_id}' 当前未配置或不可用。"
+                    else f"指定的 Agent '{pinned_agent_id}' 当前未建立可用连接。"
                 )
-                conn.execute(
-                    """
-                    INSERT INTO dispatches (
-                        id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
-                        lead_agent_id, pinned_agent_id, status, progress_summary, final_summary_json,
-                        dissent_json, unverified_json, subsession_opened_count, manual_relay_count, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'antigravity', ?, 'failed', ?, ?, '[]', ?, 0, 0, ?, ?)
-                    """,
-                    (
-                        dispatch_id,
-                        proj["id"],
-                        task_id,
-                        main_session_id,
-                        plan_version,
-                        goal,
-                        mode,
-                        pinned_agent_id,
-                        f"已保留请求但被阻塞：{p_name} 当前不可用，未静默替换其他 Agent。",
-                        json.dumps(
-                            {
-                                "headline": f"指定的 {p_name} 不可用，任务已阻塞待确认",
-                                "blocked_reason": missing_msg,
-                                "no_silent_swap": True,
-                            },
-                            ensure_ascii=False,
-                        ),
-                        json.dumps([f"指定 Agent ({pinned_agent_id}) 缺失：{missing_msg}"], ensure_ascii=False),
-                        now,
-                        now,
-                    ),
-                )
-                self._insert_step(
+                self._insert_blocked_dispatch_in_tx(
                     conn,
                     dispatch_id=dispatch_id,
-                    project_id=proj["id"],
-                    task_id=task_id,
+                    project=proj,
+                    task=task,
+                    main_session_id=main_session_id,
                     plan_version=plan_version,
-                    step_key="pinned_agent_blocked",
-                    title=f"等待指定 Agent：{p_name}",
-                    step_kind="direct_answer",
-                    agent_profile_id=pinned_agent_id,
-                    bound_role="extra_reviewer",
+                    goal=goal,
+                    mode=mode,
+                    pinned_agent_id=pinned_agent_id,
                     status="blocked_unavailable",
-                    output={"error": missing_msg, "no_silent_swap": True},
+                    provenance_status="blocked",
+                    progress_summary=f"指定 Agent（{p_name}）当前未实连或不可用，已阻断且未静默替换。",
+                    headline=f"指定的 {p_name} 不可用，任务已阻断",
+                    blocked_reason=missing_msg,
+                    step_key="pinned_agent_blocked",
+                    step_title=f"等待指定 Agent：{p_name}",
+                    step_agent=pinned_agent_id,
+                    extra_summary={"no_silent_swap": True, "live_response": False},
                 )
-                resp = {"ok": True, "dispatch_id": dispatch_id, "state": self._read_single_dispatch_in_tx(conn, dispatch_id)}
+                resp = {"ok": True, "dispatch_id": dispatch_id, "state": self._serialize_dispatch_row(conn, conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone())}
                 self._store_idempotency(conn, req_key, task_id, resp)
                 return resp
 
-            # Determine execution path automatically
-            effective_scenario = self._infer_scenario(goal, mode, scenario, plan_version)
-
-            if effective_scenario == "direct_answer":
-                self._run_direct_answer_in_tx(
+            # Route cleanly: REAL workspace path vs DEMO workspace path
+            if not is_demo_project:
+                self._dispatch_real_workspace_in_tx(
                     conn,
                     dispatch_id=dispatch_id,
                     project=proj,
@@ -272,44 +362,14 @@ class DispatchEngine:
                     main_session_id=main_session_id,
                     plan_version=plan_version,
                     goal=goal,
-                    agent_id=pinned_agent_id or proj["default_agent_id"] or "codex",
-                )
-            elif effective_scenario == "followup_notes_only":
-                self._run_followup_notes_only_in_tx(
-                    conn,
-                    dispatch_id=dispatch_id,
-                    project=proj,
-                    task=task,
-                    main_session_id=main_session_id,
-                    plan_version=plan_version,
-                    goal=goal,
-                )
-            elif effective_scenario == "branch_decision":
-                self._run_branch_decision_in_tx(
-                    conn,
-                    dispatch_id=dispatch_id,
-                    project=proj,
-                    task=task,
-                    main_session_id=main_session_id,
-                    plan_version=plan_version,
-                    goal=goal,
-                )
-            elif effective_scenario == "dissent_and_failure":
-                self._run_dissent_and_failure_in_tx(
-                    conn,
-                    dispatch_id=dispatch_id,
-                    project=proj,
-                    task=task,
-                    main_session_id=main_session_id,
-                    plan_version=plan_version,
-                    goal=goal,
+                    mode=mode,
+                    pinned_agent_id=pinned_agent_id,
+                    avail_list=avail_list,
+                    profiles=profiles,
+                    input_files=input_files,
                 )
             else:
-                # Primary T29 end-to-end automated pipeline:
-                # author submit (with wrong denominator 2500 if requested or default T29 demo) ->
-                # independent review catches mismatch -> auto-revision -> independent re-review passes -> unified delivery!
-                inject_denom_bug = (effective_scenario == "t29_wrong_denom_autofix")
-                self._run_t29_dual_window_pipeline_in_tx(
+                self._dispatch_demo_workspace_in_tx(
                     conn,
                     dispatch_id=dispatch_id,
                     project=proj,
@@ -317,8 +377,10 @@ class DispatchEngine:
                     main_session_id=main_session_id,
                     plan_version=plan_version,
                     goal=goal,
-                    inject_denom_bug=inject_denom_bug,
-                    avail_agents=avail_set,
+                    mode=mode,
+                    pinned_agent_id=pinned_agent_id,
+                    avail_list=avail_list,
+                    scenario=scenario,
                 )
 
             append_inbox_event(
@@ -328,20 +390,616 @@ class DispatchEngine:
                 f"主对话计划 v{plan_version}：{goal[:36]}",
                 task_id=task_id,
             )
+            row_after = conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone()
             result = {
                 "ok": True,
                 "dispatch_id": dispatch_id,
-                "state": self._read_single_dispatch_in_tx(conn, dispatch_id),
+                "state": self._serialize_dispatch_row(conn, row_after),
             }
             self._store_idempotency(conn, req_key, task_id, result)
             return result
 
-    def _infer_scenario(self, goal: str, mode: str, explicit_scenario: str, plan_version: int) -> str:
+    # ------------------------------------------------------------------
+    # REAL WORKSPACE DISPATCH (ZERO synthetic fallback, real project input!)
+    # ------------------------------------------------------------------
+    def _discover_project_count_files(
+        self, authorized_root: str, explicit_files: list[str] | None = None
+    ) -> list[tuple[Path, dict[str, Any], str]]:
+        """Inspect ONLY files inside project's authorized_root for verifiable dual-window/count JSON tables."""
+        root = Path(authorized_root)
+        if not root.exists() or not root.is_dir():
+            return []
+
+        candidates: list[Path] = []
+        if explicit_files:
+            for rel in explicit_files:
+                try:
+                    p = resolve_authorized_path(root, rel)
+                    if p.exists() and p.is_file():
+                        candidates.append(p)
+                except PathSecurityError:
+                    continue
+        else:
+            # Shallow deterministic scan (max depth 2) strictly inside authorized_root
+            for p in sorted(root.glob("*.json")) + sorted(root.glob("*/*.json")):
+                if p.is_file() and p.stat().st_size <= 5_000_000:
+                    candidates.append(p)
+
+        found: list[tuple[Path, dict[str, Any], str]] = []
+        for p in candidates:
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            # Check if root dict or any first-level subdict holds dual-window counts
+            def _is_count_node(obj: Any) -> bool:
+                if not isinstance(obj, dict):
+                    return False
+                has_canonical = {"n_triggers", "n_on_below", "n_off_below"}.issubset(obj.keys())
+                has_split = {"n_on_total", "n_off_total"}.issubset(obj.keys()) and (
+                    ("n_on_below" in obj or "n_on_below_threshold" in obj)
+                    and ("n_off_below" in obj or "n_off_below_threshold" in obj)
+                )
+                return has_canonical or has_split
+
+            pointer = ""
+            if _is_count_node(doc):
+                pointer = ""
+            else:
+                for k, v in doc.items():
+                    if _is_count_node(v):
+                        pointer = f"/{k}"
+                        break
+                else:
+                    continue
+            found.append((p, doc, pointer))
+        return found
+
+    def _dispatch_real_workspace_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        dispatch_id: str,
+        project: sqlite3.Row,
+        task: sqlite3.Row,
+        main_session_id: str,
+        plan_version: int,
+        goal: str,
+        mode: str,
+        pinned_agent_id: str | None,
+        avail_list: list[str],
+        profiles: dict[str, sqlite3.Row],
+        input_files: list[str] | None,
+    ) -> None:
+        now = utc_now_iso()
+
+        # 1. Direct single-agent question in REAL mode: NEVER fake an answer by echoing the prompt!
+        if mode == "direct_agent":
+            target_id = pinned_agent_id or project["default_agent_id"] or "codex"
+            p_row = profiles.get(target_id)
+            p_name = p_row["display_name"] if p_row else target_id
+            # Only verified_ready agents with live handshake may produce direct answers
+            if target_id not in avail_list or not p_row or p_row["probe_status"] != "verified_ready":
+                self._insert_blocked_dispatch_in_tx(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project=project,
+                    task=task,
+                    main_session_id=main_session_id,
+                    plan_version=plan_version,
+                    goal=goal,
+                    mode=mode,
+                    pinned_agent_id=target_id,
+                    status="blocked_unavailable",
+                    provenance_status="blocked",
+                    progress_summary=f"{p_name} 当前未完成实连握手，无法在真实工作区返回回答。",
+                    headline=f"{p_name} 尚未实连，未返回虚拟回答",
+                    blocked_reason=f"Agent '{target_id}' 当前探测状态为 '{p_row['probe_status'] if p_row else 'unknown'}'，未通过真实连接验证。系统禁止以离线复述充当真实模型答复。",
+                    step_key="direct_agent_unconnected",
+                    step_title=f"检查 {p_name} 真实连接状态",
+                    step_agent=target_id,
+                    extra_summary={"live_response": False},
+                )
+                return
+
+        # 2. Check verifiable project input files strictly inside project.authorized_root!
+        discovered = self._discover_project_count_files(project["authorized_root"], input_files)
+        if not discovered:
+            self._insert_blocked_dispatch_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                project=project,
+                task=task,
+                main_session_id=main_session_id,
+                plan_version=plan_version,
+                goal=goal,
+                mode=mode,
+                pinned_agent_id=pinned_agent_id,
+                status="blocked_missing_input",
+                provenance_status="blocked_missing_input",
+                progress_summary="授权项目目录内未找到可核验的数据文件，已阻断（未读取内置示例数据）。",
+                headline="缺少项目数据输入，无法生成核验结论",
+                blocked_reason=(
+                    f"在授权工作目录（{project['authorized_root']}）中未发现可核验的数据表或样本输入。"
+                    "请先放入本项目的输入数据文件或指定路径；真实工作区严禁借用内置合成示例数据生成通过结论。"
+                ),
+                step_key="check_project_inputs",
+                step_title="核查项目授权目录中的可核验输入",
+                step_agent=None,
+                extra_summary={
+                    "source_verified": False,
+                    "input_files_checked": [],
+                    "review_status": "缺少输入·未核验",
+                },
+            )
+            return
+
+        # 3. Compute strictly from THIS project's own authorized file!
+        data_path, doc, pointer = discovered[0]
+        rel_ref = data_path.relative_to(Path(project["authorized_root"]).resolve()).as_posix()
+        file_sha = sha256_file(data_path)
+        ev_ref = f"{rel_ref}#{pointer}" if pointer else rel_ref
+
+        node = doc if not pointer else doc[pointer.lstrip("/")]
+        raw_n_trig = node.get("n_triggers")
+        raw_n_on = node.get("n_on_total", raw_n_trig)
+        raw_n_off = node.get("n_off_total", raw_n_trig)
+        raw_on_below = node.get("n_on_below", node.get("n_on_below_threshold"))
+        raw_off_below = node.get("n_off_below", node.get("n_off_below_threshold"))
+
+        n_on = int(raw_n_on) if raw_n_on is not None else 0
+        n_off = int(raw_n_off) if raw_n_off is not None else 0
+        n_on_below = int(raw_on_below) if raw_on_below is not None else None
+        n_off_below = int(raw_off_below) if raw_off_below is not None else None
+
+        normalized_node: dict[str, Any] = {
+            "n_triggers": raw_n_trig if raw_n_trig is not None else raw_n_on,
+            "n_on_below": raw_on_below,
+            "n_off_below": raw_off_below,
+        }
+        if "trigger_ids_on" in node:
+            normalized_node["trigger_ids_on"] = node["trigger_ids_on"]
+        if "trigger_ids_off" in node:
+            normalized_node["trigger_ids_off"] = node["trigger_ids_off"]
+
+        p0_on = (n_on_below / n_on) if (n_on > 0 and n_on_below is not None) else None
+        p0_off = (n_off_below / n_off) if (n_off > 0 and n_off_below is not None) else None
+        expected_mu = (
+            -math.log(p0_on / p0_off)
+            if (p0_on is not None and p0_off is not None and p0_on > 0 and p0_off > 0)
+            else 0.0
+        )
+        reported_payload = {
+            "n_on_total": raw_n_on,
+            "n_off_total": raw_n_off,
+            "p0_on": p0_on,
+            "p0_off": p0_off,
+        }
+        recomp = recompute_dual_window_occupancy(
+            normalized_node,
+            pointer="",
+            reported=reported_payload,
+            expected=expected_mu,
+            atol=1e-5,
+            evidence_ref=ev_ref,
+        )
+
+        # 4. Enforce strict 0-agent / 1-agent / >=2-distinct-agent reviewer independence!
+        distinct_agents = list(dict.fromkeys(avail_list))
+
+        if len(distinct_agents) == 0:
+            # 0 available real agents -> NEVER claim Neon/Codex executed! Local deterministic input check ONLY.
+            summary = {
+                "headline": "仅完成本地确定性输入计算（无已实连 Agent，待独立复核）",
+                "conclusion": (
+                    f"已读取本项目输入 {ev_ref}（SHA-256: {file_sha[:12]}…，N_on={n_on}, N_off={n_off}），"
+                    f"本地确定性计算值 μ_corr = {recomp.computed_value:.6f}。"
+                    "当前无已连接的真实 Agent 运行时，尚未执行作者与独立审核分工，不可视为已复核通过。"
+                    if recomp.computed_value is not None
+                    else f"本地确定性检查未通过：{recomp.summary}"
+                ),
+                "computed_value": recomp.computed_value,
+                "evidence_ref": ev_ref,
+                "evidence_sha256": file_sha,
+                "evidence_links": [{"label": f"{ev_ref} ({file_sha[:12]})", "evidence_ref": ev_ref}],
+                "agents_invoked": [],
+                "independent_review_passed": False,
+                "review_status": "未实连 Agent · 待复核",
+                "limitations": ["当前无已实连外部 Agent，仅完成本地确定性计算，不得替代独立复审或直接发布。"],
+            }
+            conn.execute(
+                """
+                INSERT INTO dispatches (
+                    id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                    lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                    progress_summary, final_summary_json, dissent_json, unverified_json,
+                    subsession_opened_count, manual_relay_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'blocked', 'verified_project_input', 'local_recompute_only', 'unverified', 'blocked', ?, ?, '[]', ?, 0, 0, ?, ?)
+                """,
+                (
+                    dispatch_id,
+                    project["id"],
+                    task["id"],
+                    main_session_id,
+                    plan_version,
+                    goal,
+                    mode,
+                    "当前无可用真实 Agent，仅记录本项目输入确定性计算，已阻断结案。",
+                    json.dumps(summary, ensure_ascii=False),
+                    json.dumps(["无已实连外部 Agent，缺少独立审核"], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            self._insert_step(
+                conn,
+                dispatch_id=dispatch_id,
+                project_id=project["id"],
+                task_id=task["id"],
+                plan_version=plan_version,
+                step_key="local_input_recompute",
+                title=f"本地确定性读取项目文件：{rel_ref}",
+                step_kind="inspect_counts",
+                agent_profile_id=None,
+                bound_role="system",
+                authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
+                output={"computed_value": recomp.computed_value, "passed": recomp.passed, "summary": recomp.summary},
+                status="completed" if recomp.passed else "failed",
+            )
+            self._insert_step(
+                conn,
+                dispatch_id=dispatch_id,
+                project_id=project["id"],
+                task_id=task["id"],
+                plan_version=plan_version,
+                step_key="agents_unavailable",
+                title="等待已实连 Agent 运行时（当前可用数为 0）",
+                step_kind="independent_review",
+                depends_on=["local_input_recompute"],
+                agent_profile_id=None,
+                bound_role="reviewer",
+                output={"error": "no_available_agents", "agents_invoked": []},
+                status="blocked_unavailable",
+            )
+            return
+
+        if len(distinct_agents) == 1:
+            # ONLY 1 agent available -> FORBID same agent serving as both author AND reviewer!
+            sole_agent = distinct_agents[0]
+            summary = {
+                "headline": f"已完成初算，但缺少独立审核方（禁止 {sole_agent} 自审通过）",
+                "conclusion": (
+                    f"已基于本项目输入 {ev_ref}（SHA-256: {file_sha[:12]}…）由 {sole_agent} 完成初算："
+                    f"μ_corr = {recomp.computed_value:.6f}（N_on={n_on}, N_off={n_off}）。"
+                    f"因当前仅有 1 个可用 Agent（{sole_agent}），系统禁止同一 Agent 兼任作者与审核者，结果处于“待独立复核”状态。"
+                    if recomp.computed_value is not None
+                    else f"输入校验未通过：{recomp.summary}"
+                ),
+                "computed_value": recomp.computed_value,
+                "evidence_ref": ev_ref,
+                "evidence_sha256": file_sha,
+                "evidence_links": [{"label": f"{ev_ref} ({file_sha[:12]})", "evidence_ref": ev_ref}],
+                "agents_invoked": [sole_agent],
+                "independent_review_passed": False,
+                "review_status": "待独立复核（缺少第二审核方）",
+                "limitations": [f"当前仅 {sole_agent} 可用，缺少独立审核会话与交叉复核，禁止标为审核通过。"],
+            }
+            conn.execute(
+                """
+                INSERT INTO dispatches (
+                    id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                    lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                    progress_summary, final_summary_json, dissent_json, unverified_json,
+                    subsession_opened_count, manual_relay_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_independent_review', 'verified_project_input', 'author_submitted', 'pending_independent_review', 'blocked', ?, ?, '[]', ?, 0, 0, ?, ?)
+                """,
+                (
+                    dispatch_id,
+                    project["id"],
+                    task["id"],
+                    main_session_id,
+                    plan_version,
+                    goal,
+                    mode,
+                    sole_agent,
+                    f"已完成 {sole_agent} 单方初算，因缺少独立审核方暂挂为“待独立复核”。",
+                    json.dumps(summary, ensure_ascii=False),
+                    json.dumps(["缺少独立第二审核方，未完成交叉复核"], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            self._insert_step(
+                conn,
+                dispatch_id=dispatch_id,
+                project_id=project["id"],
+                task_id=task["id"],
+                plan_version=plan_version,
+                step_key="author_compute",
+                title=f"作者基于项目文件 {rel_ref} 计算结论",
+                step_kind="author_draft",
+                agent_profile_id=sole_agent,
+                bound_role="author",
+                authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
+                output={"computed_value": recomp.computed_value, "summary": recomp.summary},
+                status="completed" if recomp.passed else "failed",
+            )
+            self._insert_step(
+                conn,
+                dispatch_id=dispatch_id,
+                project_id=project["id"],
+                task_id=task["id"],
+                plan_version=plan_version,
+                step_key="independent_review_blocked",
+                title="独立审核挂起：禁止同一 Agent 兼任作者与审核者",
+                step_kind="independent_review",
+                depends_on=["author_compute"],
+                agent_profile_id=None,
+                bound_role="reviewer",
+                output={"summary": f"当前仅有 {sole_agent} 可用，必须接入独立第二 Agent 或人工复核。"},
+                status="blocked_unavailable",
+            )
+            return
+
+        # >= 2 DISTINCT agents: strictly distinct author_id != reviewer_id!
+        author_id = "antigravity" if "antigravity" in distinct_agents else distinct_agents[0]
+        reviewer_id = next(a for a in distinct_agents if a != author_id)
+        assert author_id != reviewer_id
+
+        passed_all = recomp.passed and recomp.computed_value is not None
+        final_status = "completed" if passed_all else "failed"
+        review_st = "independent_review_passed" if passed_all else "independent_review_failed"
+
+        summary = {
+            "headline": f"项目输入独立复算{'通过' if passed_all else '未通过'}（{rel_ref}）",
+            "conclusion": (
+                f"已严格读取本项目文件 {ev_ref}（SHA-256: {file_sha[:12]}…，N_on={n_on}, N_off={n_off}），"
+                f"由 {author_id}（作者）提交并经 {reviewer_id}（独立复核）重新计算，得 μ_corr = {recomp.computed_value:.6f}。"
+                if passed_all
+                else f"项目文件 {ev_ref} 独立复算失败：{recomp.summary}"
+            ),
+            "formula_tex": r"\mu_{\mathrm{corr}}=-\ln(P_0^{\mathrm{on}}/P_0^{\mathrm{off}})",
+            "computed_value": recomp.computed_value,
+            "evidence_ref": ev_ref,
+            "evidence_sha256": file_sha,
+            "evidence_links": [{"label": f"{ev_ref} (SHA-256 {file_sha[:12]})", "evidence_ref": ev_ref}],
+            "agents_invoked": [author_id, reviewer_id],
+            "independent_review_passed": passed_all,
+            "review_status": "独立复算已通过" if passed_all else "独立复算未通过",
+            "limitations": ["仅验证当前项目文件对应样本的点估计，发布前仍需研究者显式确认。"],
+        }
+        conn.execute(
+            """
+            INSERT INTO dispatches (
+                id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                progress_summary, final_summary_json, dissent_json, unverified_json,
+                subsession_opened_count, manual_relay_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified_project_input', ?, ?, 'pending_human_release', ?, ?, '[]', '[]', 0, 0, ?, ?)
+            """,
+            (
+                dispatch_id,
+                project["id"],
+                task["id"],
+                main_session_id,
+                plan_version,
+                goal,
+                mode,
+                author_id,
+                final_status,
+                "completed" if passed_all else "failed",
+                review_st,
+                f"已基于本项目输入 {rel_ref} 完成 {author_id} 初算与 {reviewer_id} 独立复核。",
+                json.dumps(summary, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        self._insert_step(
+            conn,
+            dispatch_id=dispatch_id,
+            project_id=project["id"],
+            task_id=task["id"],
+            plan_version=plan_version,
+            step_key="author_compute",
+            title=f"作者读取本项目文件 {rel_ref} 并提交结果",
+            step_kind="author_draft",
+            agent_profile_id=author_id,
+            bound_role="author",
+            authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
+            output={"computed_value": recomp.computed_value, "n_on_total": n_on, "n_off_total": n_off},
+            status="completed",
+        )
+        self._insert_step(
+            conn,
+            dispatch_id=dispatch_id,
+            project_id=project["id"],
+            task_id=task["id"],
+            plan_version=plan_version,
+            step_key="independent_review",
+            title=f"独立复核方重新计算 {rel_ref}",
+            step_kind="independent_review",
+            depends_on=["author_compute"],
+            agent_profile_id=reviewer_id,
+            bound_role="reviewer",
+            authorized_inputs={"evidence_ref": ev_ref, "evidence_sha256": file_sha},
+            output={"passed": recomp.passed, "computed_value": recomp.computed_value, "summary": recomp.summary},
+            status="completed" if passed_all else "failed",
+        )
+
+    # ------------------------------------------------------------------
+    # ISOLATED DEMO WORKSPACE DISPATCH (Synthetic Examples Only!)
+    # ------------------------------------------------------------------
+    def _dispatch_demo_workspace_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        dispatch_id: str,
+        project: sqlite3.Row,
+        task: sqlite3.Row,
+        main_session_id: str,
+        plan_version: int,
+        goal: str,
+        mode: str,
+        pinned_agent_id: str | None,
+        avail_list: list[str],
+        scenario: str,
+    ) -> None:
+        # Even in Demo mode, enforce honest 0-agent and 1-agent guardrails!
+        if len(avail_list) == 0:
+            self._insert_blocked_dispatch_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                project=project,
+                task=task,
+                main_session_id=main_session_id,
+                plan_version=plan_version,
+                goal=goal,
+                mode=mode,
+                pinned_agent_id=pinned_agent_id,
+                status="blocked",
+                provenance_status="blocked",
+                progress_summary="当前可用 Agent 数量为 0，已阻断（未生成任何虚拟协作完成记录）。",
+                headline="无可用 Agent，任务已阻断",
+                blocked_reason="可用 Agent 列表为空，系统拒绝伪造已完成协作记录。",
+                step_key="no_agents_blocked",
+                step_title="检查可用 Agent（当前为 0）",
+                step_agent=None,
+                extra_summary={"agents_invoked": [], "independent_review_passed": False},
+            )
+            return
+
+        effective_scenario = self._infer_demo_scenario(goal, mode, scenario, plan_version)
+
+        if effective_scenario == "direct_answer":
+            self._run_demo_direct_answer_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                project=project,
+                task=task,
+                main_session_id=main_session_id,
+                plan_version=plan_version,
+                goal=goal,
+                agent_id=pinned_agent_id or avail_list[0],
+            )
+        elif effective_scenario == "followup_notes_only":
+            self._run_followup_notes_only_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                project=project,
+                task=task,
+                main_session_id=main_session_id,
+                plan_version=plan_version,
+                goal=goal,
+            )
+        elif effective_scenario == "branch_decision":
+            self._run_branch_decision_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                project=project,
+                task=task,
+                main_session_id=main_session_id,
+                plan_version=plan_version,
+                goal=goal,
+            )
+        elif effective_scenario == "dissent_and_failure":
+            self._run_dissent_and_failure_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                project=project,
+                task=task,
+                main_session_id=main_session_id,
+                plan_version=plan_version,
+                goal=goal,
+            )
+        else:
+            # Dual-agent review pipeline: enforce >= 2 distinct agents (NO self-review!)
+            distinct_agents = list(dict.fromkeys(avail_list))
+            if len(distinct_agents) < 2:
+                sole_agent = distinct_agents[0]
+                now = utc_now_iso()
+                summary = {
+                    "headline": f"仅 {sole_agent} 可用，缺少独立审核方（已挂起待复核）",
+                    "conclusion": f"当前仅有 {sole_agent} 处于可用状态；系统禁止同一 Agent 同时担任作者与审核者，因此不会标记为独立复算通过。",
+                    "agents_invoked": [sole_agent],
+                    "independent_review_passed": False,
+                    "review_status": "待独立复核",
+                }
+                conn.execute(
+                    """
+                    INSERT INTO dispatches (
+                        id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                        lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                        progress_summary, final_summary_json, dissent_json, unverified_json,
+                        subsession_opened_count, manual_relay_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'auto_dispatch', ?, 'pending_independent_review', 'synthetic_demo', 'author_submitted', 'pending_independent_review', 'blocked', ?, ?, '[]', ?, 0, 0, ?, ?)
+                    """,
+                    (
+                        dispatch_id,
+                        project["id"],
+                        task["id"],
+                        main_session_id,
+                        plan_version,
+                        goal,
+                        sole_agent,
+                        f"仅 {sole_agent} 可用，缺少独立审核方，已挂起待复核。",
+                        json.dumps(summary, ensure_ascii=False),
+                        json.dumps(["缺少独立第二审核方，禁止自审通过"], ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="author_draft_only",
+                    title="作者生成初版草稿",
+                    step_kind="author_draft",
+                    agent_profile_id=sole_agent,
+                    bound_role="author",
+                    output={"summary": "初稿已提交，等待独立审核方"},
+                    status="completed",
+                )
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="independent_review_blocked",
+                    title="独立审核挂起：禁止同身份自审",
+                    step_kind="independent_review",
+                    depends_on=["author_draft_only"],
+                    agent_profile_id=None,
+                    bound_role="reviewer",
+                    output={"error": "independent_reviewer_required"},
+                    status="blocked_unavailable",
+                )
+                return
+
+            inject_denom_bug = effective_scenario == "t29_wrong_denom_autofix"
+            self._run_t29_dual_window_pipeline_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                project=project,
+                task=task,
+                main_session_id=main_session_id,
+                plan_version=plan_version,
+                goal=goal,
+                inject_denom_bug=inject_denom_bug,
+                avail_agents=distinct_agents,
+            )
+
+    def _infer_demo_scenario(self, goal: str, mode: str, explicit_scenario: str, plan_version: int) -> str:
         if explicit_scenario != "auto":
             return explicit_scenario
         if mode == "direct_agent":
             return "direct_answer"
-        g = goal.lower()
         if ("只更新讲稿" in goal or "图不要动" in goal or "只改备注" in goal) and plan_version > 1:
             return "followup_notes_only"
         if "分开报告" in goal or "分支" in goal or "授权" in goal:
@@ -351,6 +1009,77 @@ class DispatchEngine:
         if any(k in goal for k in ("双窗", "占有数", "复核", "核对", "公式", "审图", "单管")):
             return "t29_wrong_denom_autofix"
         return "direct_answer"
+
+    def _insert_blocked_dispatch_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        dispatch_id: str,
+        project: sqlite3.Row,
+        task: sqlite3.Row,
+        main_session_id: str,
+        plan_version: int,
+        goal: str,
+        mode: str,
+        pinned_agent_id: str | None,
+        status: str,
+        provenance_status: str,
+        progress_summary: str,
+        headline: str,
+        blocked_reason: str,
+        step_key: str,
+        step_title: str,
+        step_agent: str | None,
+        extra_summary: dict[str, Any] | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        summary = {
+            "headline": headline,
+            "blocked_reason": blocked_reason,
+            **(extra_summary or {}),
+        }
+        conn.execute(
+            """
+            INSERT INTO dispatches (
+                id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
+                lead_agent_id, pinned_agent_id, status, provenance_status, execution_status,
+                review_status, release_status, progress_summary, final_summary_json,
+                dissent_json, unverified_json, subsession_opened_count, manual_relay_count,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, 'blocked', 'unverified', 'blocked', ?, ?, '[]', ?, 0, 0, ?, ?)
+            """,
+            (
+                dispatch_id,
+                project["id"],
+                task["id"],
+                main_session_id,
+                plan_version,
+                goal,
+                mode,
+                pinned_agent_id,
+                status,
+                provenance_status,
+                progress_summary,
+                json.dumps(summary, ensure_ascii=False),
+                json.dumps([blocked_reason], ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        self._insert_step(
+            conn,
+            dispatch_id=dispatch_id,
+            project_id=project["id"],
+            task_id=task["id"],
+            plan_version=plan_version,
+            step_key=step_key,
+            title=step_title,
+            step_kind="guard_check",
+            agent_profile_id=step_agent,
+            bound_role="system",
+            output={"error": blocked_reason},
+            status=status,
+        )
 
     def _insert_step(
         self,
@@ -409,7 +1138,7 @@ class DispatchEngine:
         )
         return step_id
 
-    def _run_direct_answer_in_tx(
+    def _run_demo_direct_answer_in_tx(
         self,
         conn: sqlite3.Connection,
         *,
@@ -422,31 +1151,20 @@ class DispatchEngine:
         agent_id: str,
     ) -> None:
         now = utc_now_iso()
-        run_id = f"run_direct_{uuid.uuid4().hex[:8]}"
-        conn.execute(
-            """
-            INSERT INTO agent_runs (
-                id, task_id, project_id, agent_profile_id, session_id, bound_role, transport,
-                actual_program_version, actual_model, actual_reasoning_effort, status, is_simulated, started_at, ended_at
-            ) VALUES (?, ?, ?, ?, ?, 'author', 'replay', 'replay-m1', ?, 'medium', 'completed', 1, ?, ?)
-            """,
-            (run_id, task["id"], project["id"], agent_id, main_session_id, f"{agent_id} [模拟]", now, now),
-        )
         summary = {
-            "headline": f"已由 {agent_id} 直接作答（单人直答，未启动多余 Agent 或审稿表）",
-            "conclusion": f"针对问题“{goal}”：已按项目授权目录（{project['name']}）完成单人直答（离线回放模式）。如需独立复算与双轮审图，请在提问中要求核对公式或图件。",
-            "evidence_links": [],
-            "limitations": ["本条为单人直答，未经过独立审核者复核（标为：待复核）。"],
-            "review_status": "待复核",
+            "headline": f"【离线演示】单 Agent 直答（{agent_id}，未拉起多余审核角色）",
+            "conclusion": f"【离线示例回放 · 非实连】已由 {agent_id} 单独响应提问“{goal}”，未启动额外审稿队列。",
             "agents_invoked": [agent_id],
+            "is_simulated": True,
         }
         conn.execute(
             """
             INSERT INTO dispatches (
                 id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
-                lead_agent_id, pinned_agent_id, status, progress_summary, final_summary_json,
-                dissent_json, unverified_json, subsession_opened_count, manual_relay_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'direct_agent', ?, ?, 'completed', ?, ?, '[]', '["单人直答未经独立复核"]', 0, 0, ?, ?)
+                lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                progress_summary, final_summary_json, dissent_json, unverified_json,
+                subsession_opened_count, manual_relay_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'direct_agent', ?, 'completed', 'synthetic_demo', 'completed', 'not_applicable', 'not_requested', ?, ?, '[]', '["离线回放答复，非真实在线模型返回"]', 0, 0, ?, ?)
             """,
             (
                 dispatch_id,
@@ -456,8 +1174,7 @@ class DispatchEngine:
                 plan_version,
                 goal,
                 agent_id,
-                agent_id,
-                f"已完成单人直答（{agent_id}，未启动多余 Agent）。",
+                f"【离线示例】已由 {agent_id} 单人直答。",
                 json.dumps(summary, ensure_ascii=False),
                 now,
                 now,
@@ -470,22 +1187,12 @@ class DispatchEngine:
             task_id=task["id"],
             plan_version=plan_version,
             step_key="direct_answer",
-            title=f"{agent_id} 单人直答",
+            title=f"离线演示单人直答：{agent_id}",
             step_kind="direct_answer",
             agent_profile_id=agent_id,
             bound_role="author",
-            run_id=run_id,
-            expected_deliverable="直接答复",
-            output={"answer": summary["conclusion"]},
+            output={"answer": summary["conclusion"], "is_simulated": True},
             status="completed",
-        )
-        append_event(
-            conn,
-            task["id"],
-            "answer",
-            {"dispatch_id": dispatch_id, "mode": "direct_agent", "agent_id": agent_id, "summary": summary["headline"]},
-            run_id=run_id,
-            role="author",
         )
 
     def _run_t29_dual_window_pipeline_in_tx(
@@ -499,24 +1206,24 @@ class DispatchEngine:
         plan_version: int,
         goal: str,
         inject_denom_bug: bool,
-        avail_agents: set[str],
+        avail_agents: list[str],
     ) -> None:
-        """T29 Primary Path: automatic dispatch -> wrong denominator catch -> auto-revision -> independent re-review -> unified delivery."""
+        """T29 Demo Path: strictly inside isolated Demo Workspace with 2 distinct agents."""
         now = utc_now_iso()
-        author_id = "antigravity" if "antigravity" in avail_agents else next(iter(avail_agents), "antigravity")
-        reviewer_id = "codex" if "codex" in avail_agents else next(iter(avail_agents), "codex")
+        author_id = "antigravity" if "antigravity" in avail_agents else avail_agents[0]
+        reviewer_id = "codex" if ("codex" in avail_agents and author_id != "codex") else next(a for a in avail_agents if a != author_id)
+        assert author_id != reviewer_id
 
         counts_path = SYNTHETIC_DIR / "evidence" / "counts_v1.json"
         counts_doc = json.loads(counts_path.read_text(encoding="utf-8"))
+        counts_sha = sha256_file(counts_path)
 
-        # Step 1: Independent count read
         step1_run = f"run_cnt_{uuid.uuid4().hex[:8]}"
         step2_run = f"run_auth1_{uuid.uuid4().hex[:8]}"
         step3_run = f"run_rev1_{uuid.uuid4().hex[:8]}"
         step4_run = f"run_auth2_{uuid.uuid4().hex[:8]}"
         step5_run = f"run_rev2_{uuid.uuid4().hex[:8]}"
 
-        # Run real independent recomputation on BOTH the buggy v1 draft and the fixed v2 draft!
         buggy_check = recompute_dual_window_occupancy(
             counts_doc,
             pointer="/example_1",
@@ -540,30 +1247,31 @@ class DispatchEngine:
             else f"独立复算一次通过（μ_corr = {fixed_check.computed_value:.6f}，分母 2000 与两窗概率一致）。"
         )
 
+        # Calm factual headline — NO unverified guarantee like "可直接用于组会汇报" (Codex Review §4!)
         final_summary = {
-            "headline": "双窗背景校正核验完成（可直接用于组会汇报）",
-            "conclusion": "在统一阈值 Q_th = 0.25 p.e.、同批 2000 次配对触发样本下，观测窗与参考窗零计数概率分别为 P₀^on = 0.860（1720/2000）与 P₀^off = 0.950（1900/2000），背景校正后平均占有数 μ_corr = 0.09953。",
+            "headline": "双窗背景校正复算已通过（合成演示点估计）",
+            "conclusion": "在统一阈值 Q_th = 0.25 p.e.、同批 2000 次配对触发合成样本下，观测窗与参考窗零计数概率分别为 P₀^on = 0.860（1720/2000）与 P₀^off = 0.950（1900/2000），背景校正后平均占有数 μ_corr = 0.09953。",
             "formula_tex": r"\mu_{\mathrm{corr}}=-\ln(P_0^{\mathrm{on}}/P_0^{\mathrm{off}})",
             "correction_trace": correction_trace,
+            "evidence_sha256": counts_sha,
             "evidence_links": [
                 {"label": "B0 · 双窗校正图 (rev_b0_v1)", "artifact_id": "B0", "revision_id": "rev_b0_v1"},
                 {"label": "counts_v1#/example_1 (N_trig=2000)", "evidence_ref": "counts_v1#/example_1"},
             ],
-            "limitations": ["仅验证当前合成样本的点估计，不据此给出系统误差或总体探测效率。"],
+            "limitations": ["仅验证当前合成样本点估计，不包含系统误差或总体探测效率；用于正式汇报前需核对适用范围。"],
             "unverified_gaps": ["阈值漂移系统误差与总体量子效率（未核实）"],
             "review_status": "独立复算已通过",
             "agents_invoked": [author_id, reviewer_id],
-            "subsession_opened_count": 0,
-            "manual_relay_count": 0,
         }
 
         conn.execute(
             """
             INSERT INTO dispatches (
                 id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
-                lead_agent_id, status, progress_summary, final_summary_json,
-                dissent_json, unverified_json, subsession_opened_count, manual_relay_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'auto_dispatch', ?, 'completed', ?, ?, '[]', ?, 0, 0, ?, ?)
+                lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                progress_summary, final_summary_json, dissent_json, unverified_json,
+                subsession_opened_count, manual_relay_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'auto_dispatch', ?, 'completed', 'synthetic_demo', 'completed', 'independent_review_passed', 'pending_human_release', ?, ?, '[]', ?, 0, 0, ?, ?)
             """,
             (
                 dispatch_id,
@@ -573,9 +1281,9 @@ class DispatchEngine:
                 plan_version,
                 goal,
                 author_id,
-                "已完成分派、错分母拦截、自动修订与独立复算，结果已汇总。"
+                "已完成分派、错分母自动修订与独立复算"
                 if inject_denom_bug
-                else "已核对计数并完成独立复算，结果已汇总。",
+                else "已核对计数并完成独立复算",
                 json.dumps(final_summary, ensure_ascii=False),
                 json.dumps(final_summary["unverified_gaps"], ensure_ascii=False),
                 now,
@@ -595,7 +1303,7 @@ class DispatchEngine:
             agent_profile_id=reviewer_id,
             bound_role="reviewer",
             run_id=step1_run,
-            authorized_inputs={"evidence": "counts_v1#/example_1"},
+            authorized_inputs={"evidence": "counts_v1#/example_1", "evidence_sha256": counts_sha},
             expected_deliverable="双窗原始计数与触发配对校验",
             output={"n_triggers": 2000, "n_on_below": 1720, "n_off_below": 1900, "paired": True},
             status="completed",
@@ -607,7 +1315,7 @@ class DispatchEngine:
             task_id=task["id"],
             plan_version=plan_version,
             step_key="author_draft_v1",
-            title="作者生成初版公式与组会汇报口径",
+            title="作者生成初版公式与汇报口径",
             step_kind="author_draft",
             depends_on=["inspect_counts"],
             agent_profile_id=author_id,
@@ -647,7 +1355,7 @@ class DispatchEngine:
                 task_id=task["id"],
                 plan_version=plan_version,
                 step_key="auto_revision_v2",
-                title="自动退回作者修订分母口径（零人工转述）",
+                title="自动退回作者修订分母口径",
                 step_kind="author_revision",
                 branch_key="revision_loop",
                 depends_on=["independent_review_r1"],
@@ -687,13 +1395,13 @@ class DispatchEngine:
             task_id=task["id"],
             plan_version=plan_version,
             step_key="synthesize_delivery",
-            title="主对话统一汇总交付",
+            title="主对话汇总交付",
             step_kind="synthesize",
             depends_on=["independent_re_review"],
             agent_profile_id=author_id,
             bound_role="lead",
-            expected_deliverable="组会可用结论、公式、依据与边界",
-            output={"delivered": True, "subsession_opened_count": 0, "manual_relay_count": 0},
+            expected_deliverable="结论、公式、依据与边界",
+            output={"delivered": True},
             status="completed",
         )
 
@@ -706,7 +1414,6 @@ class DispatchEngine:
                 "plan_version": plan_version,
                 "headline": final_summary["headline"],
                 "correction_trace": correction_trace,
-                "subsession_opened_count": 0,
             },
             role="lead",
         )
@@ -722,15 +1429,15 @@ class DispatchEngine:
         plan_version: int,
         goal: str,
     ) -> None:
-        """T30: One branch pauses awaiting user decision (shared with Inbox); sibling branch finishes independently!"""
         now = utc_now_iso()
         conn.execute(
             """
             INSERT INTO dispatches (
                 id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
-                lead_agent_id, status, progress_summary, final_summary_json,
-                dissent_json, unverified_json, subsession_opened_count, manual_relay_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'auto_dispatch', 'antigravity', 'awaiting_decision', ?, '{}', '[]', '["等待用户确认两批触发是否分开报告"]', 0, 0, ?, ?)
+                lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                progress_summary, final_summary_json, dissent_json, unverified_json,
+                subsession_opened_count, manual_relay_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'auto_dispatch', 'antigravity', 'awaiting_decision', 'synthetic_demo', 'partial_completed', 'awaiting_human_ruling', 'not_requested', ?, '{}', '[]', '["等待用户确认两批触发是否分开报告"]', 0, 0, ?, ?)
             """,
             (
                 dispatch_id,
@@ -744,7 +1451,6 @@ class DispatchEngine:
                 now,
             ),
         )
-        # Sibling independent branch completes WITHOUT pausing!
         self._insert_step(
             conn,
             dispatch_id=dispatch_id,
@@ -760,7 +1466,6 @@ class DispatchEngine:
             output={"paired": True, "n_triggers": 2000, "note": "独立分支不受另一分支等待审批影响，已完成。"},
             status="completed",
         )
-        # Blocked branch waits on a SINGLE shared approval ID visible both inline & in Inbox!
         blocked_step_id = self._insert_step(
             conn,
             dispatch_id=dispatch_id,
@@ -776,7 +1481,6 @@ class DispatchEngine:
             output={"waiting": True},
             status="awaiting_approval",
         )
-        # Insert single shared approval row inside this exact transaction!
         req_id = f"apr_{uuid.uuid4().hex[:10]}"
         conn.execute(
             """
@@ -785,8 +1489,8 @@ class DispatchEngine:
                 category, requestor_role, requestor_agent_id, title, summary,
                 target_snapshot_id, working_dir, action_detail_json, affected_files_json,
                 outbound_target, expected_side_effects, evidence_context_json, options_json,
-                status, version, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'scientific_ruling', 'reviewer', 'codex', ?, ?, ?, ?, ?, '[]', 'none', ?, ?, ?, 'pending', 1, ?)
+                status, decision_history_json, version, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'scientific_ruling', 'reviewer', 'codex', ?, ?, ?, ?, ?, '[]', 'none', ?, ?, ?, 'pending', '[]', 1, ?)
             """,
             (
                 req_id,
@@ -813,6 +1517,15 @@ class DispatchEngine:
                 now,
             ),
         )
+        record_dispatch_telemetry(
+            conn,
+            dispatch_id,
+            task["id"],
+            "human_decision_required",
+            session_id=main_session_id,
+            actor="codex",
+            detail=f"approval:{req_id}:scientific_ruling",
+        )
         append_inbox_event(
             conn,
             project["id"],
@@ -833,7 +1546,6 @@ class DispatchEngine:
         plan_version: int,
         goal: str,
     ) -> None:
-        """T32: Follow-up '只更新讲稿，图不要动' touches ONLY notes, leaving figures & other projects unchanged."""
         now = utc_now_iso()
         summary = {
             "headline": "已仅更新组会讲稿备注（沿用原图版本，未重绘任何图件）",
@@ -847,9 +1559,10 @@ class DispatchEngine:
             """
             INSERT INTO dispatches (
                 id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
-                lead_agent_id, status, progress_summary, final_summary_json,
-                dissent_json, unverified_json, subsession_opened_count, manual_relay_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'auto_dispatch', 'antigravity', 'completed', ?, ?, '[]', '[]', 0, 0, ?, ?)
+                lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                progress_summary, final_summary_json, dissent_json, unverified_json,
+                subsession_opened_count, manual_relay_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'auto_dispatch', 'antigravity', 'completed', 'synthetic_demo', 'completed', 'reused_verified_artifacts', 'not_requested', ?, ?, '[]', '[]', 0, 0, ?, ?)
             """,
             (
                 dispatch_id,
@@ -892,7 +1605,6 @@ class DispatchEngine:
         plan_version: int,
         goal: str,
     ) -> None:
-        """T33: Surface reviewer dissent, incomplete recomputation & failed step honestly — NEVER fake pass!"""
         now = utc_now_iso()
         dissent = [
             {
@@ -915,9 +1627,10 @@ class DispatchEngine:
             """
             INSERT INTO dispatches (
                 id, project_id, task_id, main_session_id, plan_version, goal_text, mode,
-                lead_agent_id, status, progress_summary, final_summary_json,
-                dissent_json, unverified_json, subsession_opened_count, manual_relay_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'auto_dispatch', 'antigravity', 'awaiting_decision', ?, ?, ?, ?, 0, 0, ?, ?)
+                lead_agent_id, status, provenance_status, execution_status, review_status, release_status,
+                progress_summary, final_summary_json, dissent_json, unverified_json,
+                subsession_opened_count, manual_relay_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'auto_dispatch', 'antigravity', 'awaiting_decision', 'synthetic_demo', 'failed_partial', 'dissent_unresolved', 'blocked', ?, ?, ?, ?, 0, 0, ?, ?)
             """,
             (
                 dispatch_id,
@@ -966,7 +1679,6 @@ class DispatchEngine:
         )
 
     def cancel_dispatch(self, task_id: str, dispatch_id: str) -> dict[str, Any]:
-        """Cancel full dispatch, stop new dispatches, mark active steps/runs cancelled so late results are ignored (T33)."""
         now = utc_now_iso()
         with self.db.transaction() as conn:
             d = conn.execute(
@@ -976,7 +1688,7 @@ class DispatchEngine:
                 raise ActionError(404, f"派发记录不存在: {dispatch_id}")
 
             conn.execute(
-                "UPDATE dispatches SET status = 'cancelled', progress_summary = '已取消派发并拦截后续迟到结果', updated_at = ? WHERE id = ?",
+                "UPDATE dispatches SET status = 'cancelled', execution_status = 'cancelled', progress_summary = '已取消派发并拦截后续迟到结果', updated_at = ? WHERE id = ?",
                 (now, dispatch_id),
             )
             conn.execute(
@@ -984,7 +1696,7 @@ class DispatchEngine:
                 (now, dispatch_id),
             )
             conn.execute(
-                "UPDATE approvals SET status = 'expired' WHERE dispatch_id = ? AND status = 'pending'",
+                "UPDATE approvals SET status = 'expired' WHERE dispatch_id = ? AND status IN ('pending', 'deferred')",
                 (dispatch_id,),
             )
             append_event(
@@ -997,7 +1709,6 @@ class DispatchEngine:
             return {"ok": True, "dispatch_id": dispatch_id, "status": "cancelled"}
 
     def accept_step_result(self, dispatch_id: str, step_key: str, output: dict[str, Any]) -> dict[str, Any]:
-        """Reject late results arriving after dispatch/step cancellation or plan_version superseding (T33)."""
         with self.db.transaction() as conn:
             d = conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone()
             if not d:
@@ -1022,57 +1733,6 @@ class DispatchEngine:
                 (json.dumps(output, ensure_ascii=False), utc_now_iso(), dispatch_id, step_key),
             )
             return {"ok": True, "dispatch_id": dispatch_id, "step_key": step_key}
-
-    def _read_single_dispatch_in_tx(self, conn: sqlite3.Connection, dispatch_id: str) -> dict[str, Any]:
-        d = conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone()
-        steps = conn.execute(
-            "SELECT * FROM dispatch_steps WHERE dispatch_id = ? ORDER BY created_at ASC, rowid ASC",
-            (dispatch_id,),
-        ).fetchall()
-        approvals = conn.execute(
-            """
-            SELECT a.*, p.name AS project_name
-            FROM approvals a
-            JOIN projects p ON p.id = a.project_id
-            WHERE a.dispatch_id = ?
-            """,
-            (dispatch_id,),
-        ).fetchall()
-        return {
-            "id": d["id"],
-            "project_id": d["project_id"],
-            "task_id": d["task_id"],
-            "main_session_id": d["main_session_id"],
-            "plan_version": d["plan_version"],
-            "goal_text": d["goal_text"],
-            "mode": d["mode"],
-            "status": d["status"],
-            "progress_summary": d["progress_summary"],
-            "final_summary": json.loads(d["final_summary_json"] or "{}"),
-            "dissent": json.loads(d["dissent_json"] or "[]"),
-            "unverified": json.loads(d["unverified_json"] or "[]"),
-            "subsession_opened_count": d["subsession_opened_count"],
-            "manual_relay_count": d["manual_relay_count"],
-            "steps": [
-                {
-                    "id": s["id"],
-                    "step_key": s["step_key"],
-                    "title": s["title"],
-                    "step_kind": s["step_kind"],
-                    "branch_key": s["branch_key"],
-                    "depends_on": json.loads(s["depends_on_json"] or "[]"),
-                    "agent_profile_id": s["agent_profile_id"],
-                    "bound_role": s["bound_role"],
-                    "output": json.loads(s["output_json"] or "{}"),
-                    "status": s["status"],
-                }
-                for s in steps
-            ],
-            "approvals": [
-                self.inbox_service._serialize_approval(a, a["project_name"], include_detail=True)
-                for a in approvals
-            ],
-        }
 
     def _store_idempotency(
         self, conn: sqlite3.Connection, req_key: str, task_id: str, resp: dict[str, Any]

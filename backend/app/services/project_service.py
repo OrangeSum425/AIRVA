@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ..db import Database, append_event, append_inbox_event, refresh_task_snapshot, utc_now_iso
+from ..db import Database, append_event, append_inbox_event, record_dispatch_telemetry, refresh_task_snapshot, utc_now_iso
 from ..security import _is_link_or_junction, sanitize_payload
 from .review_engine import ActionError
 
@@ -290,15 +290,22 @@ class ProjectService:
             # Archive protection: never archive silently if active dispatches exist unless forced
             if updates.get("is_archived") is True and not updates.get("confirm_with_active"):
                 active = conn.execute(
-                    "SELECT id, goal_text FROM dispatches WHERE project_id = ? AND status IN ('running', 'awaiting_decision')",
+                    "SELECT id, goal_text FROM dispatches WHERE project_id = ? AND status IN ('running', 'awaiting_decision', 'pending_independent_review', 'awaiting_evidence')",
                     (project_id,),
                 ).fetchall()
-                if active:
+                pending_aprs = conn.execute(
+                    "SELECT id, title FROM approvals WHERE project_id = ? AND status IN ('pending', 'deferred')",
+                    (project_id,),
+                ).fetchall()
+                if active or pending_aprs:
+                    reasons = [f"{a['id']}: {a['goal_text']}" for a in active] + [
+                        f"{p['id']}: {p['title']}" for p in pending_aprs
+                    ]
                     raise ActionError(
                         409,
-                        f"项目存在 {len(active)} 个进行中任务，请先确认处理方式再归档（归档不会删除任何本地文件或强杀运行）。",
+                        f"项目存在 {len(reasons)} 个进行中任务或待处理审批，请先确认处理方式再归档（归档不会删除任何本地文件或强杀运行）。",
                         code="archive_has_active_tasks",
-                        blocking_reasons=[f"{a['id']}: {a['goal_text']}" for a in active],
+                        blocking_reasons=reasons,
                     )
 
             name = str(updates.get("name", row["name"])).strip() or row["name"]
@@ -523,6 +530,30 @@ class ProjectService:
             """,
             (sid, project["id"], task_id, "main" if session_kind == "main_dispatch" else "direct", now),
         )
+        # Real measured telemetry (Codex Review C): opening a sub-agent or direct session while a dispatch exists increments subsession_opened!
+        if session_kind in ("sub_agent", "direct_agent"):
+            latest_disp = conn.execute(
+                "SELECT id FROM dispatches WHERE task_id = ? ORDER BY plan_version DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if latest_disp:
+                record_dispatch_telemetry(
+                    conn,
+                    latest_disp["id"],
+                    task_id,
+                    "subsession_opened",
+                    session_id=sid,
+                    actor="human",
+                    detail=f"session_kind={session_kind},agent={agent_profile_id}",
+                )
+                cnt = conn.execute(
+                    "SELECT COUNT(*) AS c FROM dispatch_telemetry_events WHERE dispatch_id = ? AND event_kind = 'subsession_opened'",
+                    (latest_disp["id"],),
+                ).fetchone()["c"]
+                conn.execute(
+                    "UPDATE dispatches SET subsession_opened_count = ? WHERE id = ?",
+                    (int(cnt), latest_disp["id"]),
+                )
         return {
             "id": sid,
             "project_id": project["id"],

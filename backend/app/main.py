@@ -53,8 +53,8 @@ class WorkspaceContext:
         registry = AgentRegistry(db)
         mcp_facade = MCPToolFacade(engine)
         projects = ProjectService(db)
-        inbox_records = InboxAndRecordsService(db)
-        dispatch = DispatchEngine(db, inbox_records)
+        inbox_records = InboxAndRecordsService(db, workspace_mode=mode)
+        dispatch = DispatchEngine(db, inbox_records, workspace_mode=mode)
 
         bundle = {
             "mode": mode,

@@ -375,6 +375,7 @@ class DesktopApi:
         self._window_title = window_title
         self._tray_holder = tray_holder if tray_holder is not None else {}
         self._window: webview.Window | None = None
+        self._latest_target: dict[str, Any] | None = None
 
     @property
     def _state(self) -> Any:
@@ -416,17 +417,38 @@ class DesktopApi:
         return {"ok": True, "path": str(chosen)}
 
     def notify(self, title: str, body: str, target_json: str = "") -> dict[str, Any]:
+        if target_json:
+            try:
+                parsed = json.loads(target_json)
+                if isinstance(parsed, dict):
+                    self._latest_target = parsed
+                    self._tray_holder["latest_target"] = parsed
+            except Exception:
+                pass
         tray = self._tray_holder.get("icon")
         if tray is not None:
             try:
-                # Safe non-sensitive notification (no private file paths or body leaks)
+                # Safe non-sensitive notification (no private file paths or body leaks; never steals focus)
                 safe_title = (str(title) or "MIRA")[:60]
                 safe_body = (str(body) or "有新的待处理事项")[:120]
                 tray.notify(safe_body, safe_title)
-                return {"ok": True}
+                return {"ok": True, "hasTarget": bool(self._latest_target)}
             except Exception:
                 pass
-        return {"ok": False}
+        return {"ok": False, "hasTarget": bool(self._latest_target)}
+
+    def navigate_to_target(self, target: dict[str, Any] | None = None) -> bool:
+        chosen = target or self._latest_target or self._tray_holder.get("latest_target")
+        if not chosen or not self._window:
+            return False
+        try:
+            payload = json.dumps(chosen, ensure_ascii=False)
+            self._window.evaluate_js(
+                f"window.__miraNavigateTarget && window.__miraNavigateTarget({payload})"
+            )
+            return True
+        except Exception:
+            return False
 
     def save_revision_image(self, revision_id: str, suggested_name: str = "") -> dict[str, Any]:
         from app.services.review_engine import ActionError
@@ -508,10 +530,11 @@ def start_system_tray(
     ico_path: Path,
     png_path: Path,
     on_show: Any,
+    on_open_latest_target: Any,
     on_quit: Any,
     tray_holder: dict[str, Any],
 ) -> None:
-    """Start Windows system tray icon on a background daemon thread (T21)."""
+    """Start Windows system tray icon on a background daemon thread (T21 & T22)."""
     try:
         import pystray
         from PIL import Image
@@ -521,6 +544,7 @@ def start_system_tray(
 
         menu = pystray.Menu(
             pystray.MenuItem("显示 MIRA", lambda _icon, _item: on_show(), default=True),
+            pystray.MenuItem("查看最新待处理", lambda _icon, _item: on_open_latest_target()),
             pystray.MenuItem("退出 MIRA", lambda _icon, _item: on_quit()),
         )
         icon = pystray.Icon("MIRA", image, "MIRA · 多 Agent 科研协作工作台", menu)
@@ -628,23 +652,36 @@ def run_desktop_smoke(
         js("document.querySelector('[data-testid=\"task-tab-dispatch\"]')?.click()")
         time.sleep(0.4)
         js("document.querySelector('[data-testid=\"quick-goal-t29\"]')?.click()")
-        time.sleep(0.8)
+        time.sleep(2.4)  # allow earlier workspace-switch toast to clear before screenshot
         t29 = js("""(() => {
             const text = document.body.innerText;
-            const hasDelivery = Boolean(document.querySelector('[data-testid^="delivery-card-"]'));
+            const delivery = document.querySelector('[data-testid^="delivery-card-"]');
+            const trace = document.querySelector('[data-testid^="correction-trace-"]');
             const hasComposerModel = Boolean(document.querySelector('[data-testid="composer-model-trigger"]'));
             const hasKatex = document.querySelectorAll('.katex').length > 0;
+            const noHypeWord = !text.includes('可直接用于组会');
+            const traceCollapsed = Boolean(trace && !trace.open);
+            const noDupPillInDelivery = delivery ? delivery.querySelectorAll('.pill-pass').length === 0 : false;
             return {
-                hasDelivery,
+                hasDelivery: Boolean(delivery),
                 hasComposerModel,
                 hasKatex,
-                hasZeroCounts: text.includes('手动开启子会话 0 次') && text.includes('手动转述 0 次'),
-                hasAutoFix: text.includes('2500') && text.includes('2000'),
+                noHypeWord,
+                traceCollapsed,
+                noDupPillInDelivery,
             };
         })()""")
         record(
             "R2_03_t29_main_dispatch_dark",
-            bool(t29 and t29["hasDelivery"] and t29["hasComposerModel"] and t29["hasZeroCounts"] and t29["hasAutoFix"]),
+            bool(
+                t29
+                and t29["hasDelivery"]
+                and t29["hasComposerModel"]
+                and t29["hasKatex"]
+                and t29["noHypeWord"]
+                and t29["traceCollapsed"]
+                and t29["noDupPillInDelivery"]
+            ),
             t29,
         )
         snap("03_main_dispatch_dark")
@@ -671,14 +708,18 @@ def run_desktop_smoke(
         # 4. Open Unified Inbox -> Capture Approval Detail (Dark) & approve allow_once
         js("document.querySelector('[data-testid=\"nav-inbox\"]')?.click()")
         time.sleep(0.5)
-        inb = js("""(() => ({
-            hasInbox: Boolean(document.querySelector('[data-testid="inbox-view"]')),
-            hasDetail: Boolean(document.querySelector('[data-testid="inbox-detail-pane"]')),
-            hasBoundaryNotice: document.body.innerText.includes('执行授权边界'),
-        }))()""")
+        inb = js("""(() => {
+            const jsonDet = document.querySelector('[data-testid="inbox-evidence-json-disclosure"]');
+            return {
+                hasInbox: Boolean(document.querySelector('[data-testid="inbox-view"]')),
+                hasDetail: Boolean(document.querySelector('[data-testid="inbox-detail-pane"]')),
+                hasBoundaryNotice: document.body.innerText.includes('执行授权边界'),
+                rawJsonCollapsed: !jsonDet || !jsonDet.open,
+            };
+        })()""")
         record(
             "R2_04_inbox_approval_detail_dark",
-            bool(inb and inb["hasInbox"] and inb["hasDetail"] and inb["hasBoundaryNotice"]),
+            bool(inb and inb["hasInbox"] and inb["hasDetail"] and inb["hasBoundaryNotice"] and inb["rawJsonCollapsed"]),
             inb,
         )
         snap("04_inbox_approval_dark")
@@ -765,22 +806,53 @@ def run_desktop_smoke(
         time.sleep(0.45)
         snap("10_results_figure_light")
 
-        # 8. Narrow Window (960x700) Verification — sidebar collapses cleanly without overlap
+        # 8. Narrow Window (960x700) Verification — BOTH rails collapse & full scientific figure visible above the fold!
         window.resize(960, 700)
         time.sleep(0.55)
         js("document.querySelector('[data-testid=\"theme-toggle-btn\"]')?.click()")  # back to dark
-        time.sleep(0.4)
-        narrow = js("""(() => ({
-            width: window.innerWidth,
-            railHidden: !Boolean(document.querySelector('[data-testid="main-nav-rail"]')),
-            noHorizOverflow: document.documentElement.scrollWidth <= window.innerWidth + 2,
-        }))()""")
+        time.sleep(0.45)
+        narrow = js("""(() => {
+            const img = document.querySelector('.figure-img');
+            const rect = img ? img.getBoundingClientRect() : null;
+            const visTop = rect ? Math.max(0, rect.top) : 0;
+            const visBottom = rect ? Math.min(window.innerHeight, rect.bottom) : 0;
+            const visibleHeight = Math.max(0, visBottom - visTop);
+            return {
+                width: window.innerWidth,
+                height: window.innerHeight,
+                railHidden: !Boolean(document.querySelector('[data-testid="main-nav-rail"]')),
+                inspectorCollapsed: !Boolean(document.querySelector('.right-inspector')),
+                hasInspectorToggleBtn: Boolean(document.querySelector('[data-testid="toggle-inspector-drawer-btn"]')),
+                noHorizOverflow: document.documentElement.scrollWidth <= window.innerWidth + 2,
+                imgTop: rect ? Math.round(rect.top) : -1,
+                imgWidth: rect ? Math.round(rect.width) : 0,
+                imgVisibleHeight: Math.round(visibleHeight),
+                imgBottomFitsViewport: Boolean(rect && rect.bottom <= window.innerHeight - 30),
+            };
+        })()""")
         record(
             "R2_08_narrow_window_layout",
-            bool(narrow and narrow["railHidden"] and narrow["noHorizOverflow"]),
+            bool(
+                narrow
+                and narrow["railHidden"]
+                and narrow["inspectorCollapsed"]
+                and narrow["hasInspectorToggleBtn"]
+                and narrow["noHorizOverflow"]
+                and narrow["imgTop"] >= 0
+                and narrow["imgTop"] < narrow["height"] * 0.45
+                and narrow["imgVisibleHeight"] >= 220
+                and narrow["imgWidth"] >= 460
+                and narrow["imgBottomFitsViewport"]
+            ),
             narrow,
         )
         snap("11_narrow_960_dark")
+
+        # 9. Notification deep-link navigation (T22)
+        js("window.__miraNavigateTarget && window.__miraNavigateTarget({ view: 'inbox' })")
+        time.sleep(0.35)
+        dl = js("Boolean(document.querySelector('[data-testid=\"inbox-view\"]'))")
+        record("R2_09_notification_deeplink", bool(dl), {"navigatedToInbox": bool(dl)})
 
         errs = js("window.__smokeErrors || []")
         if errs:
@@ -960,8 +1032,12 @@ def main() -> int:
     window.events.shown += on_shown
     window.events.closing += on_closing
 
+    def open_latest_target() -> None:
+        restore_window()
+        js_api.navigate_to_target()
+
     if not args.smoke_test:
-        start_system_tray(ico_path, png_path, restore_window, explicit_quit, tray_holder)
+        start_system_tray(ico_path, png_path, restore_window, open_latest_target, explicit_quit, tray_holder)
 
     smoke_holder: dict[str, Any] = {}
     try:

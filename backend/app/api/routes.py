@@ -121,7 +121,22 @@ class DispatchRequest(BaseModel):
     pinned_agent_id: str | None = None
     available_agent_ids: list[str] | None = None
     scenario: str = "auto"
+    input_files: list[str] | None = None
     request_id: str | None = None
+
+
+class TelemetryEventRequest(BaseModel):
+    event_kind: str
+    session_id: str | None = None
+    actor: str = "human"
+    detail: str = ""
+
+
+class PermissionReceiptRequest(BaseModel):
+    executed: bool
+    exit_code: int = 0
+    produced_files: list[str] = Field(default_factory=list)
+    note: str = ""
 
 
 class ApprovalCreateRequest(BaseModel):
@@ -583,7 +598,22 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
                 pinned_agent_id=body.pinned_agent_id,
                 available_agent_ids=body.available_agent_ids,
                 scenario=body.scenario,
+                input_files=body.input_files,
                 idempotency_key=body.request_id,
+            )
+        except ActionError as exc:
+            return _handle_action_error(exc)
+
+    @router.post("/tasks/{task_id}/dispatch/{dispatch_id}/telemetry")
+    def post_dispatch_telemetry(task_id: str, dispatch_id: str, body: TelemetryEventRequest):
+        try:
+            return active()["dispatch"].record_telemetry_event(
+                task_id,
+                dispatch_id,
+                event_kind=body.event_kind,
+                session_id=body.session_id,
+                actor=body.actor,
+                detail=body.detail,
             )
         except ActionError as exc:
             return _handle_action_error(exc)
@@ -652,6 +682,20 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
                 expected_session_id=body.expected_session_id,
                 expected_snapshot_id=body.expected_snapshot_id,
                 idempotency_key=body.request_id,
+            )
+        except ActionError as exc:
+            return _handle_action_error(exc)
+
+    @router.post("/runs/{run_id}/permissions/{request_id}/receipt")
+    def post_execution_permission_receipt(run_id: str, request_id: str, body: PermissionReceiptRequest):
+        try:
+            return active()["inbox_records"].record_permission_receipt(
+                run_id=run_id,
+                request_id=request_id,
+                executed=body.executed,
+                exit_code=body.exit_code,
+                produced_files=body.produced_files,
+                note=body.note,
             )
         except ActionError as exc:
             return _handle_action_error(exc)

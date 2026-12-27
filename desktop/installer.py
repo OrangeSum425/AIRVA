@@ -182,21 +182,37 @@ def perform_uninstall(
         if desk.exists():
             desk.unlink(missing_ok=True)
 
-    # Remove program files; if running from inside install_dir, schedule deferred cleanup via cmd
+    # Remove program files; delete everything except our own running exe immediately,
+    # then schedule detached cleanup of the remaining exe & empty directory from parent cwd.
+    exe_path = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
     running_inside = False
-    try:
-        Path(sys.executable).resolve().relative_to(install_dir)
-        running_inside = getattr(sys, "frozen", False)
-    except ValueError:
-        running_inside = False
+    if exe_path is not None:
+        try:
+            exe_path.relative_to(install_dir)
+            running_inside = True
+        except ValueError:
+            running_inside = False
 
-    if running_inside and sys.platform == "win32":
-        subprocess.Popen(
-            ["cmd", "/c", f'ping 127.0.0.1 -n 3 >nul & rmdir /s /q "{install_dir}"'],
-            creationflags=0x08000000,
-        )
-    elif install_dir.exists():
-        shutil.rmtree(install_dir, ignore_errors=True)
+    if install_dir.exists():
+        if running_inside and sys.platform == "win32":
+            for child in list(install_dir.iterdir()):
+                if exe_path and child.resolve() == exe_path:
+                    continue
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    try:
+                        child.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            cleanup_cmd = f'cmd /c "ping 127.0.0.1 -n 3 >nul & rmdir /s /q ""{install_dir}"""'
+            subprocess.Popen(
+                cleanup_cmd,
+                cwd=str(install_dir.parent),
+                creationflags=0x08000000 | 0x00000008,
+            )
+        else:
+            shutil.rmtree(install_dir, ignore_errors=True)
 
     # STRICT RULE: User data under %LOCALAPPDATA%\MIRA is NEVER deleted automatically!
     return {

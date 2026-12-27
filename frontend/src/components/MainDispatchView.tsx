@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   BookmarkPlus,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -45,10 +44,29 @@ interface MainDispatchViewProps {
 const DISPATCH_STATUS_MAP: Record<string, { label: string; cls: string }> = {
   completed: { label: '已完成汇总', cls: 'pill-pass' },
   awaiting_decision: { label: '等待你的决定', cls: 'pill-warn' },
+  awaiting_evidence: { label: '等待补充证据', cls: 'pill-warn' },
+  pending_independent_review: { label: '待独立复核', cls: 'pill-warn' },
   running: { label: '协作推进中', cls: 'pill-accent' },
-  failed: { label: '已阻塞 / 失败', cls: 'pill-fail' },
+  blocked: { label: '条件未满足·已阻断', cls: 'pill-fail' },
+  blocked_missing_input: { label: '缺少项目输入', cls: 'pill-fail' },
+  blocked_unavailable: { label: 'Agent 未实连', cls: 'pill-fail' },
+  failed: { label: '复核未通过', cls: 'pill-fail' },
   completed_with_dissent: { label: '已交付（含未解分歧）', cls: 'pill-warn' },
   cancelled: { label: '已取消', cls: 'pill' },
+};
+
+const DECISION_OPTION_LABELS: Record<string, string> = {
+  split_report: '分开报告',
+  merge_report: '合并报告',
+  request_more_evidence: '要求补充证据',
+  defer: '暂缓决定',
+  reopen: '重新打开',
+  adopt_with_reason: '说明理由并采纳',
+  reject_and_rework: '退回重做',
+  allow_release: '同意按此口径发布',
+  hold_release: '暂缓发布',
+  allow_once: '仅允许本次',
+  reject: '拒绝',
 };
 
 function formatDissentItem(item: string | Record<string, unknown>): string {
@@ -128,9 +146,17 @@ export function MainDispatchView({
       await onRefreshAll();
       const st = res.state?.status;
       if (st === 'awaiting_decision') {
-        onToast('有一项关键操作需要你的确认，已直接在主对话展示（与“待我处理”同步）');
-      } else if (st === 'completed') {
-        onToast('协作已完成并汇总结果（手动开启子会话 0 次，手动转述 0 次）');
+        const apr = res.state?.approvals?.[0];
+        onToast('有一项关键决定需要确认，已同步至“待我处理”');
+        if (apr) {
+          void getDesktopBridge()?.notify(
+            'MIRA · 需要你的决定',
+            `${project.name} 有待处理审批事项`,
+            { project_id: project.id, task_id: task.id, approval_id: apr.id, view: 'inbox' }
+          );
+        }
+      } else if (st === 'blocked_missing_input' || st === 'blocked_unavailable' || st === 'blocked') {
+        onToast('任务已阻断，请查看缺口说明');
       }
       window.setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 80);
     } catch (err) {
@@ -143,7 +169,7 @@ export function MainDispatchView({
   const handleInlineDecision = async (apr: ApprovalItem, choice: string) => {
     setDecisionBusyId(apr.id);
     try {
-      const reason = (decisionReasons[apr.id] || '').trim() || `在主对话中确认：${choice}`;
+      const reason = (decisionReasons[apr.id] || '').trim() || `主对话决定：${DECISION_OPTION_LABELS[choice] || choice}`;
       if (apr.category === 'execution_permission') {
         await api.decideExecutionPermission(apr.run_id || 'run_inline', apr.id, {
           decision: choice === 'reject' ? 'reject' : 'allow_once',
@@ -162,11 +188,15 @@ export function MainDispatchView({
       }
       await loadDispatches();
       await onRefreshAll();
-      onToast(
-        choice === 'reject'
-          ? '已拒绝该操作，对应支线已停止'
-          : '已确认放行本次操作，系统已继续推进并同步更新“待我处理”'
-      );
+      if (choice === 'defer') {
+        onToast('已暂缓该决定，保留在“待我处理”中可随时继续');
+      } else if (choice === 'reject') {
+        onToast('已拒绝该操作，对应支线已停止');
+      } else if (choice === 'request_more_evidence') {
+        onToast('已记录补证要求，已创建后续补充证据步骤');
+      } else {
+        onToast('已记录决定并同步更新主对话与“待我处理”');
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : '审批处理失败');
       await loadDispatches();
@@ -178,20 +208,24 @@ export function MainDispatchView({
   const handleSaveToRecord = async (d: DispatchRecord) => {
     try {
       const fs = d.final_summary || {};
-      const hasVerified = d.status === 'completed' && (d.dissent?.length || 0) === 0;
+      const canMarkVerified =
+        d.status === 'completed' &&
+        (d.dissent?.length || 0) === 0 &&
+        d.review_status === 'independent_review_passed' &&
+        Boolean(fs.evidence_sha256 || d.provenance_status === 'synthetic_demo');
       await api.createRecord(project.id, {
         question: d.goal_text,
         statement: fs.conclusion || fs.answer || fs.headline || d.progress_summary,
         record_type: 'conclusion',
-        status: hasVerified ? 'verified' : 'pending_verify',
+        status: canMarkVerified ? 'verified' : 'pending_verify',
         limitations: [...(fs.limitations || []), ...(d.unverified || [])],
         decision_reason: `来自主对话汇总（分工步骤 ${(d.steps || []).length} 步）`,
-        evidence_version: hasVerified ? `dispatch_v${d.plan_version}` : '',
-        evidence_sha256: hasVerified ? `sha_${d.id}` : '',
+        evidence_version: canMarkVerified ? `dispatch_v${d.plan_version}` : '',
+        evidence_sha256: canMarkVerified ? fs.evidence_sha256 || `sha_${d.id}` : '',
         task_id: task.id,
       });
       await onRefreshAll();
-      onToast(hasVerified ? '已保存为“已核实”科研记录' : '已保存为“待验证”科研记录');
+      onToast(canMarkVerified ? '已保存为“已核实”科研记录' : '已保存为“待验证”科研记录');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存科研记录失败');
     }
@@ -222,17 +256,19 @@ export function MainDispatchView({
           ) : dispatches.length === 0 ? (
             <div
               style={{
-                padding: '40px 16px 20px',
+                padding: '36px 12px 20px',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 14,
               }}
             >
-              <div style={{ fontSize: 22, fontWeight: 700, color: 'var(--text-primary)' }}>
+              <div style={{ fontSize: 21, fontWeight: 700, color: 'var(--text-primary)' }}>
                 {project.name} · {task.title}
               </div>
-              <div style={{ fontSize: 15, color: 'var(--text-secondary)', lineHeight: 1.7 }}>
-                只需在下方说清研究目标，MIRA 会自动规划分工、执行独立数值复算并在发现问题时触发自动修正，最终在同一窗口汇总交付结果。需要你拍板的权限或科研裁决也会直接呈现在对话中。
+              <div style={{ fontSize: 14.5, color: 'var(--text-secondary)', lineHeight: 1.7 }}>
+                {workspaceMode === 'real'
+                  ? '在下方输入研究目标，系统仅读取当前授权项目目录内的本地输入文件并按实连 Agent 独立分工核验，绝不借用内置示例数据。'
+                  : '在下方输入研究目标或选择离线合成示例，体验自动分工、错分母拦截、树状修正分支与审批同步流程。'}
               </div>
 
               {workspaceMode === 'demo' && (
@@ -241,7 +277,7 @@ export function MainDispatchView({
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 8,
-                    marginTop: 8,
+                    marginTop: 4,
                     padding: 14,
                     borderRadius: 'var(--radius-md)',
                     background: 'var(--bg-elevated)',
@@ -259,7 +295,7 @@ export function MainDispatchView({
                       disabled={submitting}
                       onClick={() =>
                         void handleSubmitGoal(
-                          '核算 B0 双窗占有数并校对公式，核对通过后汇总组会结论',
+                          '核算 B0 双窗占有数并校对公式，核对通过后汇总结论',
                           't29_wrong_denom_autofix'
                         )
                       }
@@ -303,29 +339,39 @@ export function MainDispatchView({
               const stMeta = DISPATCH_STATUS_MAP[d.status] || { label: d.status, cls: 'pill' };
               const stepsOpen = Boolean(expandedSteps[d.id]);
               const steps = Array.isArray(d.steps) ? d.steps : [];
-              const pendingAprs = (Array.isArray(d.approvals) ? d.approvals : []).filter(
-                (a) => a.status === 'pending'
+              const actionableAprs = (Array.isArray(d.approvals) ? d.approvals : []).filter(
+                (a) => a.can_decide ?? (a.status === 'pending' || a.status === 'deferred')
               );
               const fs = d.final_summary || {};
               const hasDelivery = Boolean(fs.headline || fs.conclusion || fs.answer || fs.blocked_reason);
               const dissentList = Array.isArray(d.dissent) ? d.dissent : [];
               const unverifiedList = Array.isArray(d.unverified) ? d.unverified : [];
+              const limitationsText = [...unverifiedList, ...(fs.limitations || [])].filter(Boolean).join('；');
+              const evidenceText =
+                fs.evidence_links && fs.evidence_links.length > 0
+                  ? fs.evidence_links.map((x) => x.label).join('；')
+                  : fs.evidence_ref || '';
 
               return (
                 <div key={d.id} className="dispatch-turn" data-testid={`dispatch-card-${d.id}`}>
                   {/* User Goal Bubble */}
                   <div className="goal-bubble">{d.goal_text}</div>
 
-                  {/* Calm 1-line Verifiable Progress Strip + Collapsible Steps Drawer */}
+                  {/* Single Quiet Status Strip (No duplicated completion badges elsewhere) */}
                   <div className="progress-strip">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
                       <span className={`pill ${stMeta.cls}`}>{stMeta.label}</span>
-                      <span style={{ color: 'var(--text-primary)', fontWeight: 500 }}>
+                      <span style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
                         {d.progress_summary}
                       </span>
-                      {workspaceMode === 'demo' && (
+                      {d.provenance_status === 'synthetic_demo' && (
                         <span className="pill pill-sim" style={{ fontSize: 10.5 }}>
                           离线示例
+                        </span>
+                      )}
+                      {d.provenance_status === 'unverified_legacy' && (
+                        <span className="pill pill-warn" style={{ fontSize: 10.5 }}>
+                          来源待核实
                         </span>
                       )}
                     </div>
@@ -339,15 +385,15 @@ export function MainDispatchView({
                     >
                       {stepsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                       <Layers size={13} />
-                      {stepsOpen ? '收起分工' : `展开分工 (${steps.length})`}
+                      {stepsOpen ? '收起分工' : `分工流程 (${steps.length})`}
                     </button>
                   </div>
 
-                  {/* Collapsible Tree / Branch Flow Graph (Collapsed by default!) */}
+                  {/* Collapsible Tree / Branch Flow Graph */}
                   {stepsOpen && <DispatchFlowTree dispatchId={d.id} steps={steps} />}
 
-                  {/* Inline Necessary Decision Cards (Shared 1:1 approval.id with Inbox — T30) */}
-                  {pendingAprs.map((apr) => {
+                  {/* Inline Actionable Decision Cards (Pending or Deferred — Resumable on same approval_id) */}
+                  {actionableAprs.map((apr) => {
                     const files = Array.isArray(apr.affected_files) ? apr.affected_files : [];
                     const opts = Array.isArray(apr.options) ? apr.options : [];
                     return (
@@ -358,16 +404,19 @@ export function MainDispatchView({
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                            <ShieldAlert size={16} style={{ color: 'var(--warn-fg)' }} />
+                            <ShieldAlert size={15} style={{ color: 'var(--warn-fg)' }} />
                             <strong>{apr.title}</strong>
                             <span className="pill pill-warn">{apr.category_label}</span>
+                            {apr.status === 'deferred' && (
+                              <span className="pill">已暂缓 · 可继续决定</span>
+                            )}
                           </div>
                           <button
                             type="button"
                             className="btn btn-sm btn-ghost"
                             onClick={() => onOpenInboxItem(apr.id)}
                           >
-                            在“待我处理”中查看详情
+                            查看审批详情
                           </button>
                         </div>
 
@@ -376,10 +425,6 @@ export function MainDispatchView({
                         <div className="detail-kv-grid">
                           <span className="detail-kv-label">所属项目</span>
                           <span>{apr.project_name}</span>
-                          <span className="detail-kv-label">工作目录</span>
-                          <span className="mono" style={{ fontSize: 12 }}>
-                            {apr.working_dir || project.authorized_root}
-                          </span>
                           <span className="detail-kv-label">具体动作</span>
                           <span className="mono" style={{ fontSize: 12 }}>
                             {String(apr.action_detail?.command || apr.action_detail?.action || apr.title)}
@@ -399,8 +444,8 @@ export function MainDispatchView({
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                           <input
                             className="input-clean"
-                            style={{ flex: 1, minWidth: 200, padding: '6px 10px', fontSize: 12.5 }}
-                            placeholder="可选：补充确认或拒绝理由…"
+                            style={{ flex: 1, minWidth: 190, padding: '6px 10px', fontSize: 12.5 }}
+                            placeholder="可选：补充理由…"
                             value={decisionReasons[apr.id] || ''}
                             onChange={(e) =>
                               setDecisionReasons((prev) => ({ ...prev, [apr.id]: e.target.value }))
@@ -436,7 +481,7 @@ export function MainDispatchView({
                                 disabled={decisionBusyId === apr.id}
                                 onClick={() => void handleInlineDecision(apr, opt)}
                               >
-                                {opt}
+                                {DECISION_OPTION_LABELS[opt] || opt}
                               </button>
                             ))
                           )}
@@ -445,15 +490,12 @@ export function MainDispatchView({
                     );
                   })}
 
-                  {/* Unified Delivery Card */}
+                  {/* Clean Formal Delivery Card (Flattened borders, single status hierarchy, folded correction trace) */}
                   {hasDelivery && (
                     <div className="delivery-card" data-testid={`delivery-card-${d.id}`}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                        <h3 className="delivery-headline">
-                          {fs.headline || '协作汇总结论'}
-                        </h3>
-                        <span className={`pill ${stMeta.cls}`}>{fs.review_status || stMeta.label}</span>
-                      </div>
+                      <h3 className="delivery-headline">
+                        {fs.headline || '协作汇总结论'}
+                      </h3>
 
                       <div style={{ color: 'var(--text-primary)', whiteSpace: 'pre-wrap' }}>
                         {fs.conclusion || fs.answer || fs.blocked_reason || d.progress_summary}
@@ -465,32 +507,21 @@ export function MainDispatchView({
                         </div>
                       )}
 
+                      {/* Revision trace collapsed by default so it does not dominate visual focus */}
                       {fs.correction_trace && (
-                        <div
-                          style={{
-                            padding: '9px 12px',
-                            borderRadius: 'var(--radius-sm)',
-                            background: 'var(--teal-soft)',
-                            border: '1px solid var(--pass-border)',
-                            color: 'var(--pass-fg)',
-                            fontSize: 13,
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 4,
-                          }}
-                        >
-                          <div style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                            <Wrench size={13} />
-                            自动核验与修正记录
-                          </div>
-                          <div>{fs.correction_trace}</div>
-                        </div>
+                        <details className="quiet-disclosure" data-testid={`correction-trace-${d.id}`}>
+                          <summary>
+                            <Wrench size={12.5} style={{ verticalAlign: '-2px', marginRight: 5 }} />
+                            查看自动核验与修正记录
+                          </summary>
+                          <div className="quiet-disclosure-body">{fs.correction_trace}</div>
+                        </details>
                       )}
 
                       {dissentList.length > 0 && (
                         <div
                           style={{
-                            padding: '9px 12px',
+                            padding: '8px 11px',
                             borderRadius: 'var(--radius-sm)',
                             background: 'var(--fail-bg)',
                             border: '1px solid var(--fail-border)',
@@ -503,7 +534,7 @@ export function MainDispatchView({
                         >
                           <div style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                             <AlertTriangle size={13} />
-                            未解分歧 / 阻塞说明（系统不粉饰为通过）
+                            未解分歧 / 阻塞说明
                           </div>
                           {dissentList.map((item, i) => (
                             <div key={i}>· {formatDissentItem(item)}</div>
@@ -511,30 +542,21 @@ export function MainDispatchView({
                         </div>
                       )}
 
-                      {/* Verified vs Unverified Scope */}
-                      {(fs.review_status || unverifiedList.length > 0 || (fs.limitations?.length || 0) > 0) && (
-                        <div className="scope-strip">
-                          <div className="scope-card">
-                            <div className="scope-card-title" style={{ color: 'var(--pass-fg)' }}>
-                              <CheckCircle2 size={13} />
-                              核验结论与依据
+                      {/* Flattened Evidence & Limitations Strip (No nested bordered cards) */}
+                      {(evidenceText || limitationsText) && (
+                        <div className="delivery-meta-strip">
+                          {evidenceText && (
+                            <div className="delivery-meta-col">
+                              <span className="delivery-meta-label">核验依据</span>
+                              <span>{evidenceText}</span>
                             </div>
-                            <div style={{ color: 'var(--text-secondary)' }}>
-                              {fs.review_status || '已完成当前步骤'}
-                              {fs.evidence_links && fs.evidence_links.length > 0
-                                ? ` · ${fs.evidence_links.map((x) => x.label).join('；')}`
-                                : ''}
+                          )}
+                          {limitationsText && (
+                            <div className="delivery-meta-col">
+                              <span className="delivery-meta-label warn">未核实项与限制</span>
+                              <span>{limitationsText}</span>
                             </div>
-                          </div>
-                          <div className="scope-card">
-                            <div className="scope-card-title" style={{ color: 'var(--warn-fg)' }}>
-                              <AlertTriangle size={13} />
-                              未核实项与限制
-                            </div>
-                            <div style={{ color: 'var(--text-secondary)' }}>
-                              {[...unverifiedList, ...(fs.limitations || [])].join('；') || '无'}
-                            </div>
-                          </div>
+                          )}
                         </div>
                       )}
 
@@ -574,22 +596,29 @@ export function MainDispatchView({
                         )}
                       </div>
 
-                      {/* Quiet Technical Details Disclosure */}
-                      <details className="tech-details">
-                        <summary>
-                          协同统计与技术详情（手动开启子会话 {d.subsession_opened_count ?? 0} 次 · 手动转述 {d.manual_relay_count ?? 0} 次）
-                        </summary>
-                        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                          <span className="mono">dispatch_id: {d.id}</span>
-                          <span className="mono">plan_version: v{d.plan_version}</span>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            onClick={() => void copyId(d.id)}
-                          >
-                            {copiedId === d.id ? <Check size={12} /> : <Copy size={12} />}
-                            {copiedId === d.id ? '已复制' : '复制 ID'}
-                          </button>
+                      {/* Technical Metadata & Measured Telemetry Folded Cleanly Off Main Reading Path */}
+                      <details className="tech-details" data-testid={`tech-details-${d.id}`}>
+                        <summary>技术详情与统计</summary>
+                        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                            <span className="mono">dispatch: {d.id}</span>
+                            <span className="mono">v{d.plan_version}</span>
+                            {d.provenance_label && <span>来源：{d.provenance_label}</span>}
+                            {fs.evidence_sha256 && (
+                              <span className="mono">sha256: {fs.evidence_sha256.slice(0, 12)}</span>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              onClick={() => void copyId(d.id)}
+                            >
+                              {copiedId === d.id ? <Check size={12} /> : <Copy size={12} />}
+                              {copiedId === d.id ? '已复制' : '复制 ID'}
+                            </button>
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                            应用内实测：开启子会话 {d.telemetry?.subsession_opened_count ?? d.subsession_opened_count ?? 0} 次 · 请求人工转述 {d.telemetry?.manual_relay_requested_count ?? d.manual_relay_count ?? 0} 次 · 应用外手动复制：未测
+                          </div>
                         </div>
                       </details>
                     </div>
@@ -608,7 +637,7 @@ export function MainDispatchView({
           <textarea
             className="composer-textarea"
             data-testid="dispatch-composer-input"
-            placeholder="输入研究目标或追问（例如：核验 B0 响应占用率并汇总结果；或：只更新讲稿，图不要动）…"
+            placeholder="输入研究目标或追问（自动分派或在指定 Agent 模式下直达）…"
             value={goalInput}
             onChange={(e) => setGoalInput(e.target.value)}
             onKeyDown={(e) => {

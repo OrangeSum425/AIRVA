@@ -64,3 +64,63 @@ def test_desktop_api_missing_snapshot_guard_and_info(tmp_path: Path):
     res = api.save_revision_image("rev_b0_v0_missing", "B0_v0.png")
     assert res["ok"] is False
     assert "旧版不可用" in res["detail"]
+
+
+def test_desktop_notification_target_deeplink(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from app.config import LOCAL_SESSION_TOKEN
+
+    mod = _load_launcher_module()
+    paths = RuntimePaths(tmp_path / "rt_notif", workspace_mode="real")
+    app = create_app(runtime_paths=paths, seed=False, initial_mode="real")
+    client = TestClient(app)
+    headers = {"X-Workbench-Session": LOCAL_SESSION_TOKEN}
+
+    # Two distinct projects, each with its own approval (one active, one expired)
+    d1, d2 = tmp_path / "notif_p1", tmp_path / "notif_p2"
+    d1.mkdir()
+    d2.mkdir()
+    p1 = client.post("/api/projects", headers=headers, json={"name": "通知项目A", "authorized_root": str(d1)}).json()["project"]
+    p2 = client.post("/api/projects", headers=headers, json={"name": "通知项目B", "authorized_root": str(d2)}).json()["project"]
+    t1 = client.post(f"/api/projects/{p1['id']}/tasks", headers=headers, json={"title": "任务A"}).json()["task"]
+    t2 = client.post(f"/api/projects/{p2['id']}/tasks", headers=headers, json={"title": "任务B"}).json()["task"]
+
+    a1 = client.post(
+        "/api/approvals",
+        headers=headers,
+        json={"project_id": p1["id"], "task_id": t1["id"], "category": "scientific_ruling", "title": "项目A裁决"},
+    ).json()["approval"]
+    past = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    a2 = client.post(
+        "/api/approvals",
+        headers=headers,
+        json={"project_id": p2["id"], "task_id": t2["id"], "category": "scientific_ruling", "title": "项目B已过期裁决", "expires_at": past},
+    ).json()["approval"]
+
+    tray_holder = {}
+    api = mod.DesktopApi(app.state, port=18766, session_token="tok_notif", window_title="Test", tray_holder=tray_holder)
+    captured_js: list[str] = []
+
+    class FakeWindow:
+        def evaluate_js(self, script: str):
+            captured_js.append(script)
+            return True
+
+    api.attach_window(FakeWindow())
+    # Clicking notification for Project A routes back to exact originating project_id & approval_id
+    api.notify("待处理", "通知项目A有一项审批", f'{{"project_id":"{p1["id"]}","approval_id":"{a1["id"]}","view":"inbox"}}')
+    assert api.navigate_to_target() is True
+    assert p1["id"] in captured_js[-1] and a1["id"] in captured_js[-1] and "__miraNavigateTarget" in captured_js[-1]
+
+    # Clicking notification for Project B's expired approval navigates to read-only expired item (409 on decision!)
+    api.notify("待处理", "通知项目B有一项审批", f'{{"project_id":"{p2["id"]}","approval_id":"{a2["id"]}","view":"inbox"}}')
+    assert api.navigate_to_target() is True
+    assert p2["id"] in captured_js[-1] and a2["id"] in captured_js[-1]
+    assert client.post(
+        f"/api/inbox/{a2['id']}/decisions",
+        headers=headers,
+        json={"decision_choice": "adopt_with_reason", "reason": "过期尝试"},
+    ).status_code == 409
+    assert client.get(f"/api/inbox/{a2['id']}").json()["approval"]["status"] == "expired"
+    assert client.get(f"/api/inbox/{a2['id']}").json()["approval"]["can_decide"] is False

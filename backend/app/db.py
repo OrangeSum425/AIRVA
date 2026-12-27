@@ -182,6 +182,10 @@ CREATE TABLE IF NOT EXISTS dispatches (
     lead_agent_id TEXT NOT NULL DEFAULT 'antigravity',
     pinned_agent_id TEXT,
     status TEXT NOT NULL DEFAULT 'running',
+    provenance_status TEXT NOT NULL DEFAULT 'unverified_legacy',
+    execution_status TEXT NOT NULL DEFAULT 'not_started',
+    review_status TEXT NOT NULL DEFAULT 'unverified',
+    release_status TEXT NOT NULL DEFAULT 'not_requested',
     progress_summary TEXT NOT NULL DEFAULT '',
     final_summary_json TEXT NOT NULL DEFAULT '{}',
     dissent_json TEXT NOT NULL DEFAULT '[]',
@@ -190,6 +194,17 @@ CREATE TABLE IF NOT EXISTS dispatches (
     manual_relay_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dispatch_telemetry_events (
+    id TEXT PRIMARY KEY,
+    dispatch_id TEXT NOT NULL REFERENCES dispatches(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    event_kind TEXT NOT NULL,
+    session_id TEXT,
+    actor TEXT NOT NULL DEFAULT 'human',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS dispatch_steps (
@@ -246,6 +261,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     decision_reason TEXT NOT NULL DEFAULT '',
     decided_at TEXT,
     execution_result_json TEXT NOT NULL DEFAULT '{}',
+    decision_history_json TEXT NOT NULL DEFAULT '[]',
     version INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -529,6 +545,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_project_task ON sessions(project_id, tas
 CREATE INDEX IF NOT EXISTS idx_approvals_project_status ON approvals(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_records_project_status ON research_records(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_dispatch_task_ver ON dispatches(task_id, plan_version);
+CREATE INDEX IF NOT EXISTS idx_dispatch_telemetry_disp ON dispatch_telemetry_events(dispatch_id, event_kind);
 CREATE INDEX IF NOT EXISTS idx_inbox_events_seq ON inbox_events(seq);
 """
 
@@ -573,6 +590,11 @@ class Database:
                 ("agent_runs", "actual_reasoning_effort", "TEXT"),
                 ("chat_messages", "model_id", "TEXT"),
                 ("chat_messages", "reasoning_effort", "TEXT"),
+                ("dispatches", "provenance_status", "TEXT NOT NULL DEFAULT 'unverified_legacy'"),
+                ("dispatches", "execution_status", "TEXT NOT NULL DEFAULT 'not_started'"),
+                ("dispatches", "review_status", "TEXT NOT NULL DEFAULT 'unverified'"),
+                ("dispatches", "release_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
+                ("approvals", "decision_history_json", "TEXT NOT NULL DEFAULT '[]'"),
             ]
             for table, col, ddl in migrations:
                 existing_cols = {
@@ -641,6 +663,39 @@ def append_event(
         "target_revision_id": target_revision_id,
         "event_type": event_type,
         "payload": clean_payload,
+        "created_at": now,
+    }
+
+
+def record_dispatch_telemetry(
+    conn: sqlite3.Connection,
+    dispatch_id: str,
+    task_id: str,
+    event_kind: str,
+    *,
+    session_id: str | None = None,
+    actor: str = "human",
+    detail: str = "",
+) -> dict[str, Any]:
+    """Persist an auditable dispatch telemetry event (replaces hardcoded zero counters)."""
+    ev_id = f"tel_{uuid.uuid4().hex[:10]}"
+    now = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO dispatch_telemetry_events (
+            id, dispatch_id, task_id, event_kind, session_id, actor, detail, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (ev_id, dispatch_id, task_id, event_kind, session_id, actor, detail, now),
+    )
+    return {
+        "id": ev_id,
+        "dispatch_id": dispatch_id,
+        "task_id": task_id,
+        "event_kind": event_kind,
+        "session_id": session_id,
+        "actor": actor,
+        "detail": detail,
         "created_at": now,
     }
 

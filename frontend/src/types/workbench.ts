@@ -516,10 +516,12 @@ export interface ApprovalItem {
   options?: string[];
   status: string;
   status_label: string;
+  can_decide?: boolean;
   decision_choice?: string | null;
   decision_reason?: string | null;
   decided_by?: string | null;
   decided_at?: string | null;
+  decision_history?: Array<{ choice: string; status: string; by: string; reason: string; at: string }>;
   execution_result?: Record<string, unknown> | null;
   expires_at?: string | null;
   version: number;
@@ -534,6 +536,11 @@ export interface DispatchFinalSummary {
   correction_trace?: string;
   blocked_reason?: string;
   review_status?: string;
+  computed_value?: number | null;
+  evidence_ref?: string;
+  evidence_sha256?: string;
+  independent_review_passed?: boolean;
+  live_response?: boolean;
   limitations?: string[];
   unverified_gaps?: string[];
   untouched_artifacts?: string[];
@@ -541,6 +548,15 @@ export interface DispatchFinalSummary {
   agents_invoked?: string[];
   subsession_opened_count?: number;
   manual_relay_count?: number;
+}
+
+export interface DispatchTelemetry {
+  subsession_opened_count: number;
+  manual_relay_requested_count: number;
+  necessary_decision_count: number;
+  resolved_decision_count: number;
+  external_manual_relay_status: string;
+  telemetry_note: string;
 }
 
 export interface DispatchRecord {
@@ -554,12 +570,18 @@ export interface DispatchRecord {
   pinned_agent_id?: string | null;
   plan_version: number;
   status: string;
+  provenance_status?: string;
+  provenance_label?: string;
+  execution_status?: string;
+  review_status?: string;
+  release_status?: string;
   progress_summary: string;
   final_summary: DispatchFinalSummary;
   dissent: Array<string | Record<string, unknown>>;
   unverified: string[];
   subsession_opened_count: number;
   manual_relay_count: number;
+  telemetry?: DispatchTelemetry;
   steps: DispatchStep[];
   approvals: ApprovalItem[];
   created_at: string;

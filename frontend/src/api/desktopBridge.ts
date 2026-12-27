@@ -17,7 +17,11 @@ export interface DesktopBridge {
     content: string
   ) => Promise<{ ok: boolean; canceled?: boolean; filePath?: string }>;
   openExportsDir: () => Promise<void>;
-  notify: (title: string, body: string, target?: { view?: string; item_id?: string }) => Promise<void>;
+  notify: (
+    title: string,
+    body: string,
+    target?: { view?: string; item_id?: string; project_id?: string; task_id?: string; approval_id?: string }
+  ) => Promise<void>;
   getInfo: () => Promise<Record<string, unknown>>;
 }
 

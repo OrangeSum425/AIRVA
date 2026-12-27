@@ -930,7 +930,7 @@ button {
   border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 11px;
 }
 
 .delivery-headline {
@@ -939,6 +939,58 @@ button {
   font-weight: 600;
   color: var(--text-primary);
   line-height: 1.45;
+}
+
+/* Quiet Collapsible Disclosure (replaces loud green banners & raw JSON blocks) */
+.quiet-disclosure {
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  padding: 7px 11px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.quiet-disclosure summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.quiet-disclosure-body {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+/* Flattened Delivery Meta Strip (Zero nested bordered boxes inside delivery-card) */
+.delivery-meta-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.delivery-meta-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.delivery-meta-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.delivery-meta-label.warn {
+  color: var(--warn-fg);
 }
 
 .composer-dock {
@@ -1195,8 +1247,78 @@ button {
 }
 
 /* =========================================================================
- * Figure Review Three-Pane Workspace (Preserved M0 + Restyled Solid Tokens)
+ * Figure-First Review Workspace (Compact Top Selector Strip + Figure Above Fold)
  * ========================================================================= */
+.results-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.figure-selector-bar {
+  flex-shrink: 0;
+  min-height: 40px;
+  padding: 5px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-sidebar);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.figure-selector-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.figure-pill-btn {
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+.figure-pill-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.figure-pill-btn.active {
+  background: var(--bg-active);
+  border-color: var(--accent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.figure-selector-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.signoff-mini-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
 .workspace-body {
   flex: 1;
   display: flex;
@@ -1346,17 +1468,17 @@ button {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 24px 22px;
+  padding: 12px 20px 18px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
 }
 
 .formal-header {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
 }
 
 .eyebrow-row {
@@ -1449,13 +1571,13 @@ button {
 .figure-viewport {
   position: relative;
   width: 100%;
-  min-height: 360px;
-  max-height: 540px;
+  min-height: 260px;
+  max-height: calc(100vh - 240px);
   overflow: auto;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 16px;
+  padding: 10px 12px;
   background: var(--bg-subtle);
 }
 
@@ -1479,6 +1601,8 @@ button {
 .figure-img {
   display: block;
   max-width: 100%;
+  max-height: calc(100vh - 305px);
+  width: auto;
   height: auto;
   border-radius: 5px;
   pointer-events: none;
@@ -2056,6 +2180,20 @@ button {
     left: 0;
     z-index: 25;
     box-shadow: var(--shadow-md);
+  }
+
+  .right-inspector.drawer-open {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    z-index: 28;
+    box-shadow: var(--shadow-md);
+    max-width: calc(100vw - 24px);
+  }
+
+  .signoff-mini-strip {
+    display: none;
   }
 
   .split-view {

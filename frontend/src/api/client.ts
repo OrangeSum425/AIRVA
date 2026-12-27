@@ -351,7 +351,7 @@ export const api = {
   // ------------------------------------------------------------------
   // Unified Approval Center / Inbox (T24)
   // ------------------------------------------------------------------
-  listInbox(status: 'all' | 'pending' | 'resolved' = 'all', projectId?: string) {
+  listInbox(status: 'all' | 'pending' | 'deferred' | 'resolved' = 'all', projectId?: string) {
     const qs = new URLSearchParams({ status });
     if (projectId) qs.set('project_id', projectId);
     return request<{ pending_count: number; event_cursor: number; items: ApprovalItem[] }>(
