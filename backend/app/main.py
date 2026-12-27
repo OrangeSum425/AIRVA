@@ -38,7 +38,7 @@ def create_app(runtime_paths: RuntimePaths | None = None, *, seed: bool = True) 
     mcp_facade = MCPToolFacade(engine)
 
     app = FastAPI(
-        title="Research Workbench (M0)",
+        title="MIRA — Multi-agent Inspection for Research Artifacts (M0)",
         version="0.1.0",
         docs_url="/api/docs",
         redoc_url=None,

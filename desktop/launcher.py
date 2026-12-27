@@ -1,5 +1,6 @@
-"""Native Windows Desktop Application Launcher for Research Workbench (M0).
+"""MIRA — Native Windows Desktop Application Launcher (M0).
 
+Multi-agent Inspection for Research Artifacts.
 Runs the local-first FastAPI + SQLite + 4-Agent backend in-process on an ephemeral
 loopback port and opens a native OS desktop window powered by Microsoft Edge WebView2
 (zero browser URL bar, zero browser tabs, native Save As dialogs, native clipboard,
@@ -559,7 +560,7 @@ def run_desktop_smoke(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Research Workbench Native Desktop App")
+    parser = argparse.ArgumentParser(description="MIRA — Multi-agent Inspection for Research Artifacts (Desktop)")
     parser.add_argument("--smoke-test", action="store_true", help="Run automated desktop window verification and exit")
     parser.add_argument("--capture-dir", type=str, default=None, help="Directory to save native desktop screenshots")
     parser.add_argument("--runtime-dir", type=str, default=None, help="Override runtime directory")
@@ -599,7 +600,7 @@ def main() -> int:
     while not server.started and time.time() < deadline:
         time.sleep(0.05)
 
-    window_title = "科研工作台 · Research Workbench"
+    window_title = "MIRA · 科研审图工作台"
     geom_file = paths.base_dir / "desktop_window_state.json"
     geom = load_window_geometry(geom_file)
 

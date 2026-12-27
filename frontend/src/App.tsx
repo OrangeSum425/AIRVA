@@ -492,8 +492,25 @@ export function App() {
               <LayoutPanelLeft size={15} />
             </button>
           )}
+          <span
+            className="mono"
+            style={{
+              fontWeight: 700,
+              fontSize: 12.5,
+              letterSpacing: '0.06em',
+              color: 'var(--text-primary)',
+              padding: '2px 6px',
+              borderRadius: 5,
+              background: 'var(--bg-subtle)',
+              border: '1px solid var(--border)',
+              flexShrink: 0,
+            }}
+            title="MIRA — Multi-agent Inspection for Research Artifacts"
+          >
+            MIRA
+          </span>
           <span className="project-title" title={taskState.project?.name}>
-            {taskState.project?.name || '科研工作台'}
+            {taskState.project?.name || 'MIRA 科研审图工作台'}
           </span>
           <span className="pill" style={{ fontSize: 11 }}>
             合成示例

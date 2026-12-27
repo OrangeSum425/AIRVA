@@ -1,5 +1,6 @@
-# M0 交付与验收记录（供 Codex 独立审核）
+# MIRA · M0 交付与验收记录（供 Codex 独立审核）
 
+- **项目名称**：MIRA（**M**ulti-agent **I**nspection for **R**esearch **A**rtifacts）
 - **交付阶段**：M0（原生桌面端界面、合成数据、持久化、图件联动、四 Agent 架构与离线确定性回放）
 - **日期**：2026-12-27
 - **运行形态**：Windows 原生桌面应用（PyWebView 6.2.1 + 系统 Edge WebView2 Chromium 内核，内嵌回环 FastAPI + SQLite 本地服务）

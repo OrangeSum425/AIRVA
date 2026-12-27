@@ -1,7 +1,7 @@
 [project]
-name = "research-workbench-backend"
+name = "mira-backend"
 version = "0.1.0"
-description = "Local-first scientific figure review and multi-agent audit workbench (M0)"
+description = "MIRA (Multi-agent Inspection for Research Artifacts) — local-first scientific figure review and audit workbench"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
