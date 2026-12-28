@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { getDesktopBridge } from '../api/desktopBridge';
+import { useI18n } from '../i18n';
 import type {
   AgentProfile,
   ApprovalItem,
@@ -117,6 +118,7 @@ export function MainDispatchView({
   onOpenInboxItem,
   onToast,
 }: MainDispatchViewProps) {
+  const { t } = useI18n();
   const [dispatches, setDispatches] = useState<DispatchRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [goalInput, setGoalInput] = useState('');
@@ -132,6 +134,20 @@ export function MainDispatchView({
 
   const realAgents = agents.filter((a) => a.id !== 'replay');
   const currentAgent = realAgents.find((a) => a.id === activeAgentId) || realAgents[0];
+  const verifiedAgents = realAgents.filter((a) => a.can_dispatch_real_task);
+  const leadAgent =
+    verifiedAgents.find((a) => a.id === activeAgentId) ||
+    verifiedAgents.find((a) => a.id === 'antigravity') ||
+    verifiedAgents[0] ||
+    null;
+  const asyncReviewer =
+    leadAgent && verifiedAgents.length >= 2
+      ? verifiedAgents.find((a) => a.id === 'codex' && a.id !== leadAgent.id) ||
+        verifiedAgents.find((a) => a.id !== leadAgent.id) ||
+        null
+      : null;
+
+  const hasRunningDispatch = dispatches.some((d) => d.status === 'running');
 
   const loadDispatches = async () => {
     try {
@@ -149,6 +165,24 @@ export function MainDispatchView({
     setLoading(true);
     void loadDispatches();
   }, [task.id]);
+
+  // Live polling while any async Lead + Reviewer dispatch is running!
+  useEffect(() => {
+    if (!hasRunningDispatch) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getTaskDispatch(task.id)
+        .then((res) => {
+          const hist = Array.isArray(res.history) ? res.history : [];
+          setDispatches(hist);
+          if (!hist.some((d) => d.status === 'running')) {
+            void onRefreshAll();
+          }
+        })
+        .catch(() => undefined);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [hasRunningDispatch, task.id]);
 
   useEffect(() => {
     if (workspaceMode !== 'real') {
@@ -211,12 +245,14 @@ export function MainDispatchView({
       const res = await api.submitDispatch(task.id, {
         goal_text: text,
         mode: dispatchMode,
+        lead_agent_id: dispatchMode === 'auto_dispatch' ? (leadAgent?.id || activeAgentId || null) : null,
         pinned_agent_id: dispatchMode === 'direct_agent' ? activeAgentId : null,
         scenario: scenarioOverride,
         input_files: chosenFiles,
         input_pointer: chosenPtr,
         expected_sha256: chosenSha,
         confirm_dispatch_id: confirmDispId,
+        async_mode: workspaceMode === 'real' && dispatchMode === 'auto_dispatch' && !explicitTarget && !selectedEvidenceRef,
       });
       if (!overrideGoal) setGoalInput('');
       await loadDispatches();
@@ -600,6 +636,36 @@ export function MainDispatchView({
                         <ScientificText text={fs.conclusion || fs.answer || fs.blocked_reason || d.progress_summary} />
                       </div>
 
+                      {/* Independent Reviewer Async Cross-Check Notes */}
+                      {fs.reviewer_notes && (
+                        <div
+                          data-testid={`reviewer-notes-${d.id}`}
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'var(--bg-canvas)',
+                            border: `1px solid ${fs.independent_review_passed ? 'var(--pass-border)' : 'var(--warn-border)'}`,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 5,
+                          }}
+                        >
+                          <div
+                            style={{
+                              fontSize: 12.5,
+                              fontWeight: 600,
+                              color: fs.independent_review_passed ? 'var(--pass-fg)' : 'var(--warn-fg)',
+                            }}
+                          >
+                            {t('dispatch.reviewerNotesTitle')}
+                            {fs.reviewer_agent_id ? ` · ${fs.reviewer_agent_id}` : ''}
+                          </div>
+                          <div style={{ fontSize: 13.5, color: 'var(--text-primary)', lineHeight: 1.65, whiteSpace: 'pre-wrap' }}>
+                            <ScientificText text={fs.reviewer_notes} />
+                          </div>
+                        </div>
+                      )}
+
                       {/* In-place Candidate Input Confirmation Chips (Codex P0-1, zero sub-session required!) */}
                       {d.status === 'awaiting_input_confirmation' &&
                         fs.candidate_inputs &&
@@ -786,10 +852,48 @@ export function MainDispatchView({
       {/* Single Unified Bottom Composer */}
       <div className="composer-dock">
         <div className="composer-box">
+          {workspaceMode === 'real' && dispatchMode === 'auto_dispatch' && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '0 2px 6px',
+                fontSize: 12,
+                color: 'var(--text-muted)',
+                flexWrap: 'wrap',
+              }}
+            >
+              {leadAgent ? (
+                <span>
+                  {t('dispatch.leadLabel')}：<strong>{leadAgent.display_name}</strong>
+                  {' → '}
+                  {asyncReviewer ? (
+                    <>
+                      {t('dispatch.crossCheckWith')}：<strong>{asyncReviewer.display_name}</strong>
+                    </>
+                  ) : (
+                    <span>{t('dispatch.singleOnly')}</span>
+                  )}
+                </span>
+              ) : (
+                <span style={{ color: 'var(--warn-fg)' }}>{t('dispatch.noReadyAgent')}</span>
+              )}
+              {hasRunningDispatch && (
+                <span style={{ color: 'var(--accent)' }}>{t('dispatch.runningHint')}</span>
+              )}
+            </div>
+          )}
+
           <textarea
             className="composer-textarea"
             data-testid="dispatch-composer-input"
-            placeholder="输入研究目标或追问（自动分派或在指定 Agent 模式下直达）…"
+            placeholder={
+              dispatchMode === 'auto_dispatch'
+                ? t('dispatch.placeholderAuto')
+                : t('dispatch.placeholderDirect')
+            }
             value={goalInput}
             onChange={(e) => setGoalInput(e.target.value)}
             onKeyDown={(e) => {
@@ -809,7 +913,7 @@ export function MainDispatchView({
                   style={{ padding: '2px 9px', fontSize: 12 }}
                   onClick={() => setDispatchMode('auto_dispatch')}
                 >
-                  自动分派
+                  {t('dispatch.autoMode')}
                 </button>
                 <button
                   type="button"
@@ -817,7 +921,7 @@ export function MainDispatchView({
                   style={{ padding: '2px 9px', fontSize: 12 }}
                   onClick={() => setDispatchMode('direct_agent')}
                 >
-                  指定 Agent
+                  {t('dispatch.directMode')}
                 </button>
               </div>
 
@@ -835,11 +939,11 @@ export function MainDispatchView({
                   className="select-clean"
                   style={{ maxWidth: 210, fontSize: 12, padding: '3px 7px' }}
                   data-testid="composer-evidence-select"
-                  title="指定本项目要核验的具体输入文件与样本节点"
+                  title={t('dispatch.evidenceScope')}
                   value={selectedEvidenceRef}
                   onChange={(e) => setSelectedEvidenceRef(e.target.value)}
                 >
-                  <option value="">自动识别样本 ({projectInputs.length})</option>
+                  <option value="">{t('dispatch.autoDetect')} ({projectInputs.length})</option>
                   {projectInputs.map((inp) => (
                     <option key={inp.evidence_ref} value={inp.evidence_ref}>
                       {inp.evidence_ref} ({inp.sha256.slice(0, 6)})
@@ -859,7 +963,7 @@ export function MainDispatchView({
                   onClick={() => void handleCancelDispatch(activeRunning.id)}
                 >
                   <Square size={12} />
-                  取消当前任务
+                  {t('dispatch.cancelRun')}
                 </button>
               )}
               <button
@@ -870,7 +974,7 @@ export function MainDispatchView({
                 onClick={() => void handleSubmitGoal()}
               >
                 <Send size={13} />
-                {submitting ? '协同推进中…' : '发送目标'}
+                {submitting ? t('dispatch.submitting') : t('dispatch.submit')}
               </button>
             </div>
           </div>

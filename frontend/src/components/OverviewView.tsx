@@ -1,4 +1,5 @@
 import { ArrowRight, CheckCircle2, FolderKanban, Inbox, Plus, Settings2 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import type { ApprovalItem, ProjectSummary, WorkspaceMode } from '../types/workbench';
 
 interface OverviewViewProps {
@@ -28,8 +29,13 @@ export function OverviewView({
   onOpenAddProject,
   onSwitchToDemo,
 }: OverviewViewProps) {
+  const { locale, t } = useI18n();
   const activeProjects = projects.filter((p) => !p.is_archived);
   const runningProjects = activeProjects.filter((p) => p.running_count > 0).length;
+  const formattedDate =
+    locale === 'zh-CN'
+      ? formatChineseDate()
+      : new Intl.DateTimeFormat(locale, { dateStyle: 'full' }).format(new Date());
 
   return (
     <div className="page-container" data-testid="overview-view">
@@ -37,13 +43,13 @@ export function OverviewView({
         {/* Clean Header: Title + Date */}
         <div className="page-header-row">
           <div>
-            <h1 className="page-h1">概览</h1>
-            <div className="page-sub">{formatChineseDate()}</div>
+            <h1 className="page-h1">{t('overview.title')}</h1>
+            <div className="page-sub">{formattedDate}</div>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <button type="button" className="btn btn-primary" onClick={onOpenAddProject}>
               <Plus size={14} />
-              打开本地项目目录
+              {t('overview.openLocal')}
             </button>
           </div>
         </div>
@@ -59,7 +65,7 @@ export function OverviewView({
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', color: 'var(--text-muted)', fontSize: 13 }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Inbox size={14} />
-                待我处理
+                {t('overview.pendingTitle')}
               </span>
               <ArrowRight size={14} />
             </div>
@@ -68,8 +74,8 @@ export function OverviewView({
             </div>
             <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
               {pendingApprovals.length > 0
-                ? '包含需要确认的执行授权、科研裁决或发布决定'
-                : '当前没有阻塞的审批事项'}
+                ? t('overview.pendingDesc')
+                : t('overview.pendingEmpty')}
             </div>
           </button>
 
@@ -77,17 +83,15 @@ export function OverviewView({
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', color: 'var(--text-muted)', fontSize: 13 }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <FolderKanban size={14} />
-                活跃项目
+                {t('overview.activeProjects')}
               </span>
-              <span className="pill">{workspaceMode === 'demo' ? '离线示例' : '本地工作区'}</span>
+              <span className="pill">{workspaceMode === 'demo' ? t('overview.demoBadge') : t('overview.localBadge')}</span>
             </div>
             <div className="summary-kpi-num">{activeProjects.length}</div>
             <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
               {runningProjects > 0
-                ? `${runningProjects} 个项目有任务正在推进`
-                : activeProjects.length > 0
-                ? '所有项目当前均处于空闲或已就绪状态'
-                : '尚未添加本地项目目录'}
+                ? t('overview.projectsRunning')
+                : t('overview.projectsIdle')}
             </div>
           </div>
         </div>
@@ -96,9 +100,9 @@ export function OverviewView({
         {pendingApprovals.length > 0 && (
           <div className="card" data-testid="overview-pending-section">
             <div className="section-title-row">
-              <strong style={{ fontSize: 14.5 }}>待决定事项</strong>
+              <strong style={{ fontSize: 14.5 }}>{t('overview.pendingSection')}</strong>
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => onOpenInboxItem()}>
-                进入待我处理
+                {t('overview.goInbox')}
                 <ArrowRight size={13} />
               </button>
             </div>

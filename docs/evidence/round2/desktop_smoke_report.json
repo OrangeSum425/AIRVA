@@ -21,7 +21,7 @@
         "hasOverview": true,
         "kpiCount": 2,
         "hasPending": true,
-        "bodyText": "M\nMIRA\n新任务\n概览\n待我处理\n1\n科研记录\n项目\n响应研究\n单管响应与双窗复核\n+ 新建任务\n独立核验\n设置\n离线示例空间\n切回本地\n工作台概览\n概览\n2026 年 12 月 28 日 · 星期一\n打开本地项目目录\n待我处理\n1\n包含需要确认的执行授权、科研裁决或发布决定\n活跃项目\n离线示例\n2\n所有项目当前均处于空闲或已就绪状态\n待决定事项\n进入待我处理\n执行授权\n允许在隔离临时区生成触发配对抽检报告\n项目：独立核验 · Co"
+        "bodyText": "M\nMIRA\n新任务\n概览\n待我处理\n1\n科研记录\n项目\n响应研究\n单管响应与双窗复核\n+ 新建任务\n独立核验\n设置\n界面语言\n简体中文\nEnglish\nFrançais\n日本語\nItaliano\nDeutsch\n离线示例空间\n切回本地\n工作台概览\n概览\n2026 年 12 月 28 日 · 星期一\n打开本地项目目录\n待我处理\n1\n包含需要确认的执行授权、科研裁决或发布决定\n活跃项目\n离线示例\n2\n所有项目当前均处于空闲或已就绪状态\n待"
       }
     },
     {
@@ -84,6 +84,23 @@
         "theme": "light",
         "bodyBg": "rgb(255, 255, 255)",
         "railBg": "rgb(244, 244, 243)"
+      }
+    },
+    {
+      "name": "R2_10_i18n_six_languages",
+      "ok": true,
+      "detail": {
+        "optionCount": 6,
+        "codes": [
+          "zh-CN",
+          "en",
+          "fr",
+          "ja",
+          "it",
+          "de"
+        ],
+        "enLabel": "Overview",
+        "jaLabel": "概要"
       }
     },
     {

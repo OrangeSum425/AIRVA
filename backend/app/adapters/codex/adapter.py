@@ -22,6 +22,7 @@ from ..base import (
     ProbeResult,
     SessionHandle,
 )
+from ..discovery import resolve_agent_executable
 
 
 class CodexAppServerAdapter(AgentAdapter):
@@ -88,11 +89,7 @@ class CodexAppServerAdapter(AgentAdapter):
                 missing_requirements=missing,
             )
 
-        resolved = (
-            shutil.which(profile.executable)
-            if not Path(profile.executable).is_absolute()
-            else (profile.executable if Path(profile.executable).exists() else None)
-        )
+        resolved = resolve_agent_executable(self.adapter_id, profile.executable)
         if not resolved:
             return ProbeResult(
                 agent_id=self.adapter_id,
@@ -123,12 +120,12 @@ class CodexAppServerAdapter(AgentAdapter):
         return ProbeResult(
             agent_id=self.adapter_id,
             status="detected_unverified_isolation",
-            available=False,  # Cannot dispatch real tasks until M1 handshake + isolation verified
+            available=False,  # Cannot dispatch real tasks until handshake + isolation verified
             version=ver,
             capabilities=caps,
             models=profile.available_models,
-            message=f"检测到本地 Codex 程序（{ver or '版本未知'}），但 M0 未执行 App Server 握手与只读沙箱实测，暂不派发真实任务。",
-            missing_requirements=[*missing, "待 M1 完成 codex app-server 初始化握手与只读沙箱隔离验证"],
+            message=f"已检测到本地 Codex 程序（{ver or '版本未知'}，路径：{resolved}）；请点击“隔离抽检”验证只读握手后即可参与真实科研任务。",
+            missing_requirements=[*missing, "待完成 codex app-server 初始化握手与只读隔离抽检"],
         )
 
     def open(self, profile: AgentProfileConfig, workspace: str, role: str, policy: dict[str, Any]) -> SessionHandle:

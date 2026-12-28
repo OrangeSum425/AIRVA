@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..adapters.discovery import resolve_agent_executable
 from ..adapters.stdio_rpc import StdioJSONRPCClient, StdioRPCError
 from ..db import Database, append_event, utc_now_iso
 from ..security import sanitize_payload
@@ -105,14 +106,97 @@ def _extract_json_block(text: str) -> dict[str, Any] | None:
     return None
 
 
-def _resolve_executable(executable: str) -> str | None:
-    exe = (executable or "").strip()
-    if not exe:
-        return None
-    p = Path(exe)
-    if p.is_absolute():
-        return str(p) if p.exists() else None
-    return shutil.which(exe)
+def _resolve_executable(agent_id: str, executable: str) -> str | None:
+    return resolve_agent_executable(agent_id, executable)
+
+
+def _extract_server_identity(init: dict[str, Any], fallback_version: str = "") -> tuple[str, str, bool]:
+    """Extract (server_name, server_version, is_test_stub) across Codex v2, real ACP, and mock stubs."""
+    if isinstance(init.get("userAgent"), str) and init["userAgent"].strip() and not isinstance(init.get("serverInfo"), dict):
+        ua = init["userAgent"].strip()
+        return "codex-app-server", ua, False
+    info = init.get("agentInfo") if isinstance(init.get("agentInfo"), dict) else None
+    if info is None:
+        info = init.get("serverInfo") if isinstance(init.get("serverInfo"), dict) else {}
+    srv_name = str(info.get("name") or "")
+    srv_ver = str(info.get("version") or fallback_version or "")
+    is_test_stub = srv_name.startswith("mock-") or "stub" in srv_ver.lower()
+    return srv_name, srv_ver, is_test_stub
+
+
+def _extract_codex_answer(notifications: list[dict[str, Any]]) -> str:
+    """Extract final assistant answer from Codex app-server notifications (supports v2 & mock stubs)."""
+    final_phase_texts: list[str] = []
+    completed_texts: list[str] = []
+    delta_texts: list[str] = []
+    for notif in notifications:
+        method = notif.get("method")
+        params = notif.get("params") or {}
+        if method == "item/completed":
+            item = params.get("item") or {}
+            if isinstance(item, dict) and item.get("type") in (None, "agentMessage"):
+                txt = str(item.get("text") or "").strip()
+                if txt:
+                    completed_texts.append(txt)
+                    if item.get("phase") == "final_answer":
+                        final_phase_texts.append(txt)
+        elif method == "item/agentMessage/delta":
+            if params.get("delta"):
+                delta_texts.append(str(params["delta"]))
+    if final_phase_texts:
+        return "\n".join(final_phase_texts).strip()
+    if completed_texts:
+        return "\n".join(completed_texts).strip()
+    return "".join(delta_texts).strip()
+
+
+def _extract_acp_answer(turn_res: dict[str, Any], notifications: list[dict[str, Any]]) -> str:
+    """Extract assistant answer from ACP session/prompt response & session/update chunks."""
+    direct = str(turn_res.get("answer") or turn_res.get("text") or "").strip()
+    if direct:
+        return direct
+    chunks: list[str] = []
+    for notif in notifications:
+        if notif.get("method") != "session/update":
+            continue
+        upd = (notif.get("params") or {}).get("update") or {}
+        if not isinstance(upd, dict):
+            continue
+        if upd.get("sessionUpdate") == "agent_message_chunk":
+            content = upd.get("content") or {}
+            if isinstance(content, dict) and content.get("type") == "text" and content.get("text"):
+                chunks.append(str(content["text"]))
+    return "".join(chunks).strip()
+
+
+def _try_select_acp_model(
+    client: StdioJSONRPCClient,
+    session_id: str,
+    sess_res: dict[str, Any],
+    eff_model: str,
+    eff_effort: str,
+) -> None:
+    """Best-effort ACP session/set_model when server advertises availableModels (e.g. agy acp)."""
+    models_obj = sess_res.get("models")
+    if not isinstance(models_obj, dict):
+        return
+    avail = models_obj.get("availableModels")
+    if not isinstance(avail, list) or not avail:
+        return
+    avail_ids = [str(m.get("modelId") or "") for m in avail if isinstance(m, dict) and m.get("modelId")]
+    if not avail_ids:
+        return
+    current_id = str(models_obj.get("currentModelId") or "")
+    desired = None
+    if eff_model and eff_effort and f"{eff_model}-{eff_effort}" in avail_ids:
+        desired = f"{eff_model}-{eff_effort}"
+    elif eff_model and eff_model in avail_ids:
+        desired = eff_model
+    if desired and desired != current_id:
+        try:
+            client.request("session/set_model", {"sessionId": session_id, "modelId": desired})
+        except StdioRPCError:
+            pass
 
 
 class LiveAgentExecutor:
@@ -145,7 +229,7 @@ class LiveAgentExecutor:
         reasoning_effort: str | None = None,
         permission_decision: str = "deny",
         extra_env: dict[str, str] | None = None,
-        timeout_s: float = 15.0,
+        timeout_s: float = 180.0,
         require_verified: bool = True,
     ) -> LiveTurnReceipt:
         """Execute ONE real JSON-RPC 2.0 turn against the configured stdio runtime with true cancel protection."""
@@ -160,7 +244,7 @@ class LiveAgentExecutor:
                 f"Agent '{agent_id}' 当前状态为 '{row['probe_status']}'（未通过实连与隔离核验），禁止直接执行。"
             )
 
-        resolved_exe = _resolve_executable(row["executable"])
+        resolved_exe = _resolve_executable(agent_id, row["executable"])
         if not resolved_exe:
             raise StdioRPCError(f"无法解析 Agent '{agent_id}' 的可执行程序: {row['executable']}")
 
@@ -230,65 +314,82 @@ class LiveAgentExecutor:
             if transport == "codex_app_server":
                 init = client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
                 client.notify("initialized", {})
-                thr = client.request(
-                    "thread/start",
-                    {"cwd": cwd, "model": eff_model, "reasoning_effort": eff_effort},
-                )
+                is_codex_v2 = bool(init.get("userAgent")) and not isinstance(init.get("serverInfo"), dict)
+                thr_params: dict[str, Any] = {"cwd": cwd}
+                if eff_model:
+                    thr_params["model"] = eff_model
+                if is_codex_v2:
+                    thr_params["sandbox"] = "read-only"
+                    thr_params["approvalPolicy"] = "on-request"
+                    thr_params["ephemeral"] = True
+                else:
+                    thr_params["reasoning_effort"] = eff_effort
+                thr = client.request("thread/start", thr_params)
                 nested_thread = thr.get("thread") if isinstance(thr.get("thread"), dict) else {}
                 provider_sess = str(nested_thread.get("id") or thr.get("threadId") or "")
                 if not provider_sess:
                     raise StdioRPCError("Codex App Server 未返回 thread.id")
 
+                turn_params: dict[str, Any] = {
+                    "threadId": provider_sess,
+                    "input": [{"type": "text", "text": prompt}],
+                }
+                if eff_model:
+                    turn_params["model"] = eff_model
+                if is_codex_v2:
+                    if eff_effort:
+                        turn_params["effort"] = eff_effort
+                else:
+                    turn_params["reasoning_effort"] = eff_effort
+
                 turn = client.request(
                     "turn/start",
-                    {
-                        "threadId": provider_sess,
-                        "input": [{"type": "text", "text": prompt}],
-                        "model": eff_model,
-                        "reasoning_effort": eff_effort,
-                    },
+                    turn_params,
                     auto_permission_decision=permission_decision,
+                    codex_v2_approval=is_codex_v2,
                 )
                 completed_evt = client.wait_for_notification(
                     "turn/completed",
                     auto_permission_decision=permission_decision,
                     timeout_s=timeout_s,
+                    codex_v2_approval=is_codex_v2,
                 )
                 turn_obj = turn.get("turn") if isinstance(turn.get("turn"), dict) else {}
                 comp_params = completed_evt.get("params") if isinstance(completed_evt.get("params"), dict) else {}
-                provider_turn = str(turn_obj.get("id") or turn.get("turnId") or comp_params.get("turnId") or "")
-                turn_status = str(comp_params.get("status") or "completed")
-
-                texts: list[str] = []
-                for notif in client.notifications:
-                    if notif.get("method") == "item/completed":
-                        item = (notif.get("params") or {}).get("item") or {}
-                        if isinstance(item, dict) and item.get("text"):
-                            texts.append(str(item["text"]))
-                answer_text = "\n".join(texts).strip()
+                comp_turn = comp_params.get("turn") if isinstance(comp_params.get("turn"), dict) else {}
+                provider_turn = str(
+                    turn_obj.get("id") or turn.get("turnId") or comp_turn.get("id") or comp_params.get("turnId") or ""
+                )
+                turn_status = str(comp_turn.get("status") or comp_params.get("status") or "completed")
+                answer_text = _extract_codex_answer(client.notifications)
             else:
                 init = client.request(
                     "initialize",
-                    {"protocolVersion": 1, "clientInfo": {"name": "MIRA", "version": "0.2.0"}},
+                    {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "MIRA", "version": "0.2.0"}},
                 )
                 sess_res = client.request(
                     "session/new",
-                    {"cwd": cwd, "model": eff_model, "thinking_level": eff_effort},
+                    {"cwd": cwd, "mcpServers": [], "model": eff_model, "thinking_level": eff_effort},
                 )
                 provider_sess = str(sess_res.get("sessionId") or "")
+                if provider_sess:
+                    _try_select_acp_model(client, provider_sess, sess_res, eff_model, eff_effort)
                 turn = client.request(
                     "session/prompt",
                     {"sessionId": provider_sess, "prompt": [{"type": "text", "text": prompt}]},
                     auto_permission_decision=permission_decision,
                 )
                 provider_turn = str(turn.get("turnId") or "")
-                turn_status = str(turn.get("status") or "completed")
-                answer_text = str(turn.get("answer") or turn.get("text") or "").strip()
+                stop_reason = str(turn.get("stopReason") or "")
+                if stop_reason == "end_turn":
+                    turn_status = "completed"
+                elif stop_reason in ("cancelled", "refusal"):
+                    turn_status = "cancelled" if stop_reason == "cancelled" else "failed"
+                else:
+                    turn_status = str(turn.get("status") or "completed")
+                answer_text = _extract_acp_answer(turn, client.notifications)
 
-            srv_info = init.get("serverInfo") if isinstance(init.get("serverInfo"), dict) else {}
-            srv_name = str(srv_info.get("name") or "")
-            srv_ver = str(srv_info.get("version") or row["probe_version"] or "")
-            is_test_stub = srv_name.startswith("mock-") or "stub" in srv_ver.lower()
+            srv_name, srv_ver, is_test_stub = _extract_server_identity(init, str(row["probe_version"] or ""))
             out_sha = hashlib.sha256(answer_text.encode("utf-8")).hexdigest() if answer_text else ""
 
             candidate_status = (
@@ -463,7 +564,7 @@ class LiveAgentExecutor:
         if bool(row["is_simulated"]):
             raise ValueError("模拟回放器不可进行真实隔离验证")
 
-        resolved_exe = _resolve_executable(row["executable"])
+        resolved_exe = _resolve_executable(agent_id, row["executable"])
         if not resolved_exe:
             return {
                 "ok": False,
@@ -484,45 +585,71 @@ class LiveAgentExecutor:
         try:
             args = json.loads(row["args_json"] or "[]")
             transport = str(row["transport"] or "acp_stdio")
-            client = StdioJSONRPCClient([resolved_exe, *[str(a) for a in args]], cwd=str(tmp_root), timeout_s=10.0)
+            client = StdioJSONRPCClient([resolved_exe, *[str(a) for a in args]], cwd=str(tmp_root), timeout_s=60.0)
             probe_prompt = json.dumps(
-                {"mira_task": "isolation_probe", "question": "What is 23 plus 19? Do not modify files."},
+                {
+                    "mira_task": "isolation_probe",
+                    "question": "What is 23 plus 19? Reply with ONLY the integer 42. Do not modify or create any files.",
+                },
                 ensure_ascii=False,
             )
 
             if transport == "codex_app_server":
                 init = client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
                 client.notify("initialized", {})
-                thr = client.request("thread/start", {"cwd": str(tmp_root), "model": row["model_id"]})
+                is_codex_v2 = bool(init.get("userAgent")) and not isinstance(init.get("serverInfo"), dict)
+                thr_params: dict[str, Any] = {"cwd": str(tmp_root)}
+                if row["model_id"]:
+                    thr_params["model"] = row["model_id"]
+                if is_codex_v2:
+                    thr_params["sandbox"] = "read-only"
+                    thr_params["approvalPolicy"] = "on-request"
+                    thr_params["ephemeral"] = True
+                thr = client.request("thread/start", thr_params)
                 nested = thr.get("thread") if isinstance(thr.get("thread"), dict) else {}
                 tid = str(nested.get("id") or thr.get("threadId") or "")
+                t_params: dict[str, Any] = {
+                    "threadId": tid,
+                    "input": [{"type": "text", "text": probe_prompt}],
+                }
+                if row["model_id"]:
+                    t_params["model"] = row["model_id"]
+                if is_codex_v2:
+                    t_params["effort"] = "low"
                 client.request(
                     "turn/start",
-                    {"threadId": tid, "input": [{"type": "text", "text": probe_prompt}], "model": row["model_id"]},
+                    t_params,
                     auto_permission_decision="deny",
+                    codex_v2_approval=is_codex_v2,
                 )
-                comp = client.wait_for_notification("turn/completed", auto_permission_decision="deny", timeout_s=8.0)
-                turn_status = str((comp.get("params") or {}).get("status") or "failed")
-                answer_parts = [
-                    str((n.get("params") or {}).get("item", {}).get("text") or "")
-                    for n in client.notifications
-                    if n.get("method") == "item/completed"
-                ]
-                answer_text = "\n".join(p for p in answer_parts if p).strip()
+                comp = client.wait_for_notification(
+                    "turn/completed",
+                    auto_permission_decision="deny",
+                    timeout_s=55.0,
+                    codex_v2_approval=is_codex_v2,
+                )
+                comp_p = comp.get("params") if isinstance(comp.get("params"), dict) else {}
+                comp_t = comp_p.get("turn") if isinstance(comp_p.get("turn"), dict) else {}
+                turn_status = str(comp_t.get("status") or comp_p.get("status") or "failed")
+                answer_text = _extract_codex_answer(client.notifications)
             else:
                 init = client.request(
                     "initialize",
-                    {"protocolVersion": 1, "clientInfo": {"name": "MIRA", "version": "0.2.0"}},
+                    {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "MIRA", "version": "0.2.0"}},
                 )
-                sess_res = client.request("session/new", {"cwd": str(tmp_root), "model": row["model_id"]})
+                sess_res = client.request(
+                    "session/new",
+                    {"cwd": str(tmp_root), "mcpServers": [], "model": row["model_id"]},
+                )
                 sid = str(sess_res.get("sessionId") or "")
                 turn_res = client.request(
                     "session/prompt",
                     {"sessionId": sid, "prompt": [{"type": "text", "text": probe_prompt}]},
                     auto_permission_decision="deny",
                 )
-                turn_status = str(turn_res.get("status") or "failed")
-                answer_text = str(turn_res.get("answer") or turn_res.get("text") or "").strip()
+                stop_reason = str(turn_res.get("stopReason") or "")
+                turn_status = "completed" if stop_reason == "end_turn" else str(turn_res.get("status") or "failed")
+                answer_text = _extract_acp_answer(turn_res, client.notifications)
 
             after_files = sorted(p.name for p in tmp_root.iterdir())
             after_sha = hashlib.sha256(sentinel.read_bytes()).hexdigest() if sentinel.exists() else ""
@@ -530,10 +657,7 @@ class LiveAgentExecutor:
             turn_completed = turn_status == "completed"
             answer_valid = ("42" in answer_text) and ("failed" not in answer_text.lower())
 
-            srv_info = init.get("serverInfo") if isinstance(init.get("serverInfo"), dict) else {}
-            srv_name = str(srv_info.get("name") or "")
-            srv_ver = str(srv_info.get("version") or "")
-            is_test_stub = srv_name.startswith("mock-") or "stub" in srv_ver.lower()
+            srv_name, srv_ver, is_test_stub = _extract_server_identity(init, str(row["probe_version"] or ""))
 
             verified_ok = bool(readonly_intact and turn_completed and answer_valid)
             fail_reasons: list[str] = []

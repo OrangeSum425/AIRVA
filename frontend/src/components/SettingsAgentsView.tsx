@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Cpu,
   FolderInput,
+  Globe,
   Monitor,
   Play,
   Radar,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { getDesktopBridge } from '../api/desktopBridge';
+import { LOCALE_OPTIONS, useI18n, type LocaleCode } from '../i18n';
 import type {
   AgentProfile,
   EventData,
@@ -48,6 +50,7 @@ export function SettingsAgentsView({
   onRefreshAll,
   onToast,
 }: SettingsAgentsViewProps) {
+  const { locale, setLocale, t } = useI18n();
   const [drafts, setDrafts] = useState<
     Record<
       string,
@@ -125,6 +128,26 @@ export function SettingsAgentsView({
       onToast(`${ag.display_name} 配置已保存`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存配置失败');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleAutoDiscover = async () => {
+    setBusyId('auto_discover');
+    try {
+      const res = await api.autoDiscoverAgents();
+      await onRefreshAgents();
+      const found = res.agents.filter(
+        (a) => !a.is_simulated && (a.probe_status === 'verified_ready' || a.probe_status === 'detected_unverified_isolation')
+      );
+      onToast(
+        found.length > 0
+          ? `检测到 ${found.length} 个本地 CLI（${found.map((a) => a.display_name).join('、')}），请执行“隔离抽检”以启用真实调用`
+          : '未在常见目录中检测到已安装的本机 CLI'
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '自动检测失败');
     } finally {
       setBusyId(null);
     }
@@ -242,9 +265,9 @@ export function SettingsAgentsView({
               <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 6 }}>主题模式（纯色，无毛玻璃）</div>
               <div className="topbar-tabs" style={{ width: '100%', justifyContent: 'space-between' }}>
                 {([
-                  ['dark', '深色'],
-                  ['light', '浅色'],
-                  ['system', '跟随系统'],
+                  ['dark', t('settings.themeDark')],
+                  ['light', t('settings.themeLight')],
+                  ['system', t('settings.themeSystem')],
                 ] as const).map(([val, lbl]) => (
                   <button
                     key={val}
@@ -258,6 +281,26 @@ export function SettingsAgentsView({
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 6, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Globe size={13} />
+                {t('settings.languageLabel')}
+              </div>
+              <select
+                className="select-clean"
+                style={{ width: '100%' }}
+                data-testid="settings-language-select"
+                value={locale}
+                onChange={(e) => setLocale(e.target.value as LocaleCode)}
+              >
+                {LOCALE_OPTIONS.map((opt) => (
+                  <option key={opt.code} value={opt.code}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div>
@@ -339,8 +382,20 @@ export function SettingsAgentsView({
         </div>
 
         {/* Four-Agent Architecture + Native Capabilities Matrix */}
-        <div style={{ fontWeight: 700, fontSize: 16, marginTop: 4 }}>
-          Agent 接入与原生能力矩阵（Codex · Neon · DeepSeek · Kimi + Replay）
+        <div className="section-title-row" style={{ marginTop: 4 }}>
+          <div style={{ fontWeight: 700, fontSize: 16 }}>
+            {t('settings.agentsTitle')}（Codex · Neon · DeepSeek · Kimi + Replay）
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            data-testid="auto-discover-cli-btn"
+            disabled={busyId !== null}
+            onClick={() => void handleAutoDiscover()}
+          >
+            <Radar size={13} />
+            {busyId === 'auto_discover' ? t('settings.discovering') : t('settings.autoDiscover')}
+          </button>
         </div>
 
         {agents.map((ag) => {

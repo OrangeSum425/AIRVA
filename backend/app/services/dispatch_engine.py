@@ -242,6 +242,7 @@ class DispatchEngine:
         *,
         goal_text: str,
         mode: str = "auto_dispatch",  # 'auto_dispatch' | 'direct_agent'
+        lead_agent_id: str | None = None,
         pinned_agent_id: str | None = None,
         available_agent_ids: list[str] | None = None,
         scenario: str = "auto",
@@ -249,6 +250,7 @@ class DispatchEngine:
         input_pointer: str | None = None,
         expected_sha256: str | None = None,
         confirm_dispatch_id: str | None = None,
+        async_mode: bool = False,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         goal = goal_text.strip()
@@ -296,6 +298,7 @@ class DispatchEngine:
                 task_id=task_id,
                 goal=goal,
                 mode=mode,
+                lead_agent_id=lead_agent_id,
                 pinned_agent_id=pinned_agent_id,
                 available_agent_ids=available_agent_ids,
                 scenario=scenario,
@@ -303,6 +306,7 @@ class DispatchEngine:
                 input_pointer=input_pointer,
                 expected_sha256=expected_sha256,
                 confirm_dispatch_id=confirm_dispatch_id,
+                async_mode=async_mode,
                 req_key=req_key,
             )
             with self._inflight_lock:
@@ -320,6 +324,7 @@ class DispatchEngine:
         task_id: str,
         goal: str,
         mode: str,
+        lead_agent_id: str | None,
         pinned_agent_id: str | None,
         available_agent_ids: list[str] | None,
         scenario: str,
@@ -327,6 +332,7 @@ class DispatchEngine:
         input_pointer: str | None,
         expected_sha256: str | None,
         confirm_dispatch_id: str | None,
+        async_mode: bool,
         req_key: str,
     ) -> dict[str, Any]:
         # Re-check DB idempotency inside owner path in case a concurrent caller just committed
@@ -526,12 +532,14 @@ class DispatchEngine:
                 plan_version=plan_version,
                 goal=goal,
                 mode=mode,
+                lead_agent_id=lead_agent_id,
                 pinned_agent_id=pinned_agent_id,
                 avail_list=avail_list,
                 profiles=profiles,
                 input_files=input_files,
                 input_pointer=input_pointer,
                 expected_sha256=expected_sha256,
+                async_mode=async_mode,
             )
 
         # Demo workspace path
@@ -1181,6 +1189,729 @@ class DispatchEngine:
         self._store_idempotency(conn, req_key, task_id, result)
         return result
 
+    def _scan_workspace_manifest(self, authorized_root: str, *, limit: int = 60) -> list[str]:
+        """Collect relative file paths inside `authorized_root` (read-only, skips .git/node_modules/.venv)."""
+        root = Path(authorized_root)
+        if not root.exists() or not root.is_dir():
+            return []
+        skip_dirs = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", "dist", "build"}
+        found: list[str] = []
+        try:
+            for item in sorted(root.rglob("*")):
+                if len(found) >= limit:
+                    break
+                if any(part in skip_dirs for part in item.relative_to(root).parts):
+                    continue
+                if item.is_file():
+                    found.append(str(item.relative_to(root)).replace("\\", "/"))
+        except OSError:
+            pass
+        return found
+
+    @staticmethod
+    def _parse_general_review_verdict(text: str) -> str:
+        """Conservatively parse independent cross-review verdict: 'pass' | 'revise' | 'dissent'."""
+        raw = (text or "").strip()
+        if not raw:
+            return "dissent"
+        # Structured JSON support
+        try:
+            start, end = raw.find("{"), raw.rfind("}")
+            if start != -1 and end > start:
+                obj = json.loads(raw[start : end + 1])
+                if isinstance(obj, dict):
+                    v = str(obj.get("verdict") or "").strip().lower()
+                    if v in ("pass", "approved"):
+                        return "pass"
+                    if v in ("revise", "needs_revision"):
+                        return "revise"
+                    if v in ("dissent", "fail", "reject", "rejected"):
+                        return "dissent"
+                    if obj.get("passed") is True:
+                        return "pass"
+                    if obj.get("passed") is False:
+                        return "dissent"
+        except Exception:
+            pass
+        head = "\n".join(raw.splitlines()[:6]).upper()
+        if re.search(r"VERDICT\s*[:：]\s*PASS\b", head):
+            return "pass"
+        if re.search(r"VERDICT\s*[:：]\s*REVISE\b", head):
+            return "revise"
+        if re.search(r"VERDICT\s*[:：]\s*(DISSENT|FAIL|REJECT)\b", head):
+            return "dissent"
+        if re.search(r"VERDICT\s*[:：]\s*PASS\b", raw.upper()):
+            return "pass"
+        return "dissent"
+
+    def _execute_general_research_dispatch(
+        self,
+        *,
+        dispatch_id: str,
+        req_key: str,
+        project: dict[str, Any],
+        task: dict[str, Any],
+        main_session_id: str,
+        plan_version: int,
+        goal: str,
+        lead_agent_id: str | None,
+        avail_list: list[str],
+        profiles: dict[str, dict[str, Any]],
+        workspace_files: list[str],
+        async_mode: bool,
+    ) -> dict[str, Any]:
+        """General real-workspace multi-agent workflow: Lead Agent (e.g. Neon) + Async Independent Cross-Check (e.g. Codex)."""
+        distinct_agents = list(dict.fromkeys(avail_list))
+
+        # 0 verified agents -> honest actionable guidance (never misleading dual-window error!)
+        if len(distinct_agents) == 0:
+            with self.db.transaction() as conn:
+                self._insert_blocked_dispatch_in_tx(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project=project,
+                    task=task,
+                    main_session_id=main_session_id,
+                    plan_version=plan_version,
+                    goal=goal,
+                    mode="auto_dispatch",
+                    pinned_agent_id=lead_agent_id,
+                    status="blocked_unavailable",
+                    provenance_status="blocked",
+                    progress_summary="当前尚未连接已通过隔离抽检的本地 Agent，无法唤起主 Agent 与异步核对。",
+                    headline="尚未连接已就绪的本地 Agent（请先在设置中完成探测与隔离抽检）",
+                    blocked_reason=(
+                        f"已检测到授权目录内共 {len(workspace_files)} 个本地项目文件，但当前尚无通过「隔离抽检」的本地 Agent。"
+                        "请前往「设置 → 本地 Agent」点击「自动检测本机 CLI」，对主 Agent（如 Neon / Antigravity）与核对 Agent（如 Codex）执行「隔离抽检」；"
+                        "完成后主对话将自动唤起主 Agent 分析项目并由第二 Agent 异步独立核对。"
+                    ),
+                    step_key="agents_unavailable",
+                    step_title="等待已通过隔离抽检的主 Agent 与核对 Agent",
+                    step_agent=None,
+                    extra_summary={
+                        "agents_invoked": [],
+                        "independent_review_passed": False,
+                        "workspace_file_count": len(workspace_files),
+                        "review_status": "未连接就绪 Agent",
+                    },
+                )
+                return self._finalize_real_response(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    req_key=req_key,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    goal=goal,
+                )
+
+        # Pick Lead Agent (prefer user choice -> antigravity/Neon -> first verified)
+        if lead_agent_id and lead_agent_id in distinct_agents:
+            lead_id = lead_agent_id
+        elif "antigravity" in distinct_agents:
+            lead_id = "antigravity"
+        else:
+            lead_id = distinct_agents[0]
+
+        # Pick Independent Async Reviewer (prefer codex when distinct from lead)
+        reviewer_id: str | None = None
+        if len(distinct_agents) >= 2:
+            if lead_id != "codex" and "codex" in distinct_agents:
+                reviewer_id = "codex"
+            else:
+                reviewer_id = next((a for a in distinct_agents if a != lead_id), None)
+
+        lead_name = profiles.get(lead_id, {}).get("display_name") or lead_id
+        reviewer_name = (profiles.get(reviewer_id, {}).get("display_name") or reviewer_id) if reviewer_id else ""
+        author_sess = f"sess_lead_{dispatch_id}"
+        reviewer_sess = f"sess_reviewer_{dispatch_id}"
+
+        manifest_preview = "\n".join(f"- {p}" for p in workspace_files[:40])
+        if len(workspace_files) > 40:
+            manifest_preview += f"\n... (共 {len(workspace_files)} 个文件)"
+
+        # Register running dispatch + upfront steps immediately!
+        with self.db.transaction() as conn:
+            init_summary = {
+                "headline": f"正在由主 Agent（{lead_name}）分析项目目录…",
+                "conclusion": (
+                    f"已唤起主 Agent {lead_name} 读取授权目录内的真实文件并起草分析结论"
+                    + (f"，完成后将由 {reviewer_name} 在独立会话中异步交叉核对。" if reviewer_id else "。")
+                ),
+                "lead_agent_id": lead_id,
+                "reviewer_agent_id": reviewer_id,
+                "agents_invoked": [lead_id],
+                "independent_review_passed": False,
+                "review_status": "主 Agent 分析中",
+                "workspace_file_count": len(workspace_files),
+                "async_cross_check": bool(reviewer_id),
+            }
+            self._update_dispatch_row_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                lead_agent_id=lead_id,
+                status="running",
+                provenance_status="live_agent_response",
+                execution_status="lead_running",
+                review_status="in_progress",
+                release_status="blocked",
+                progress_summary=(
+                    f"已唤起主 Agent（{lead_name}）分析项目"
+                    + (f"，随后将由 {reviewer_name} 异步独立核对…" if reviewer_id else "…")
+                ),
+                summary=init_summary,
+                unverified=["主 Agent 正在运行中"],
+            )
+            self._insert_step(
+                conn,
+                dispatch_id=dispatch_id,
+                project_id=project["id"],
+                task_id=task["id"],
+                plan_version=plan_version,
+                step_key="lead_analysis",
+                title=f"主 Agent（{lead_name}）读取项目并给出初版结论",
+                step_kind="author_draft",
+                branch_key="lead",
+                agent_profile_id=lead_id,
+                bound_role="author",
+                authorized_inputs={"authorized_root": project["authorized_root"], "file_count": len(workspace_files)},
+                expected_deliverable="基于项目真实文件的分析结论、关键依据、假设与待核验边界",
+                output={"status": "running"},
+                status="running",
+            )
+            if reviewer_id:
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="async_cross_review",
+                    title=f"异步独立核对（{reviewer_name}）：交叉检验依据与边界",
+                    step_kind="independent_review",
+                    branch_key="cross_review",
+                    depends_on=["lead_analysis"],
+                    agent_profile_id=reviewer_id,
+                    bound_role="reviewer",
+                    authorized_inputs={"authorized_root": project["authorized_root"]},
+                    expected_deliverable="独立只读核查结论（VERDICT: PASS / REVISE / DISSENT）与具体证据核对",
+                    output={"status": "queued"},
+                    status="queued",
+                )
+            else:
+                self._insert_step(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    step_key="independent_review_blocked",
+                    title="独立审核挂起：缺少第二就绪 Agent（禁止自审通过）",
+                    step_kind="independent_review",
+                    branch_key="cross_review",
+                    depends_on=["lead_analysis"],
+                    agent_profile_id=None,
+                    bound_role="reviewer",
+                    output={"summary": f"当前仅 {lead_name} 通过隔离抽检，完成初稿后将挂起等待第二审核方。"},
+                    status="blocked_unavailable",
+                )
+            initial_resp = self._finalize_real_response(
+                conn,
+                dispatch_id=dispatch_id,
+                req_key=req_key,
+                project_id=project["id"],
+                task_id=task["id"],
+                plan_version=plan_version,
+                goal=goal,
+            )
+
+        executor = LiveAgentExecutor(self.db)
+
+        def _is_cancelled() -> bool:
+            with self.db.readonly() as conn:
+                r = conn.execute("SELECT status FROM dispatches WHERE id = ?", (dispatch_id,)).fetchone()
+                return bool(r and r["status"] == "cancelled")
+
+        def _run_pipeline() -> dict[str, Any]:
+            # --- Stage 1: Lead Agent inspects authorized project directory ---
+            lead_prompt = (
+                f"你是 MIRA 科研协作工作台的主研究员（Lead Agent: {lead_name}）。\n"
+                f"用户问题：{goal}\n\n"
+                f"当前授权项目目录（只读核查，不要修改任何项目文件）：{project['authorized_root']}\n"
+                f"目录文件索引（节选）：\n{manifest_preview}\n\n"
+                "要求：\n"
+                "1. 直接使用只读文件读取工具（如 read_file）查阅上述相关文件，不要执行终端/Shell 命令，也不要修改任何文件。\n"
+                "2. 结合本项目目录中的真实代码、配置、数据或文档回答问题，明确给出引用的相对文件路径与关键数值/参数。\n"
+                "3. 如目录中缺少支撑该结论的原始数据或实验结果，请明确指出缺失项与建议补充的检查，严禁编造数据。\n"
+                "4. 保持冷静、客观、简洁的结构：结论摘要 → 依据文件与细节 → 前提假设与待核验边界。"
+            )
+            lead_receipt = executor.execute_stdio_turn(
+                project_id=project["id"],
+                task_id=task["id"],
+                session_id=author_sess,
+                agent_id=lead_id,
+                bound_role="author",
+                cwd=project["authorized_root"],
+                prompt=lead_prompt,
+                dispatch_id=dispatch_id,
+                permission_decision="deny",
+                timeout_s=180.0,
+            )
+            if lead_receipt.status == "cancelled" or _is_cancelled():
+                with self.db.transaction() as conn:
+                    summary = {
+                        "headline": "任务已取消，未继续异步核对",
+                        "conclusion": "主 Agent 运行已被用户取消，迟到输出未采纳，异步核对未启动。",
+                        "lead_agent_id": lead_id,
+                        "reviewer_agent_id": reviewer_id,
+                        "author_run_id": lead_receipt.run_id,
+                        "reviewer_run_id": None,
+                        "agents_invoked": [lead_id],
+                        "independent_review_passed": False,
+                        "review_status": "已取消",
+                    }
+                    self._update_dispatch_row_in_tx(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        lead_agent_id=lead_id,
+                        status="cancelled",
+                        provenance_status="live_stub_verified" if lead_receipt.is_test_stub else "live_agent_response",
+                        execution_status="cancelled",
+                        review_status="unverified",
+                        release_status="blocked",
+                        progress_summary="任务已取消，已拦截后续核对步骤。",
+                        summary=summary,
+                    )
+                    conn.execute(
+                        "UPDATE dispatch_steps SET status = 'cancelled', updated_at = ? WHERE dispatch_id = ? AND status IN ('running', 'queued')",
+                        (utc_now_iso(), dispatch_id),
+                    )
+                    return self._finalize_real_response(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        req_key=req_key,
+                        project_id=project["id"],
+                        task_id=task["id"],
+                        plan_version=plan_version,
+                        goal=goal,
+                    )
+
+            if not lead_receipt.ok or not lead_receipt.answer_text:
+                with self.db.transaction() as conn:
+                    err_msg = lead_receipt.error or f"主 Agent 返回异常状态（{lead_receipt.status}）"
+                    summary = {
+                        "headline": f"主 Agent（{lead_name}）执行失败",
+                        "conclusion": f"未能完成初版分析：{err_msg}",
+                        "lead_agent_id": lead_id,
+                        "reviewer_agent_id": reviewer_id,
+                        "author_run_id": lead_receipt.run_id,
+                        "reviewer_run_id": None,
+                        "agents_invoked": [lead_id],
+                        "independent_review_passed": False,
+                        "is_test_stub": lead_receipt.is_test_stub,
+                        "review_status": "主 Agent 执行失败",
+                    }
+                    self._update_dispatch_row_in_tx(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        lead_agent_id=lead_id,
+                        status="failed",
+                        provenance_status="live_stub_verified" if lead_receipt.is_test_stub else "live_agent_response",
+                        execution_status="failed",
+                        review_status="failed",
+                        release_status="blocked",
+                        progress_summary=f"主 Agent（{lead_name}）执行失败：{err_msg}",
+                        summary=summary,
+                        unverified=[err_msg],
+                    )
+                    conn.execute(
+                        "UPDATE dispatch_steps SET status = 'failed', run_id = ?, output_json = ?, updated_at = ? WHERE dispatch_id = ? AND step_key = 'lead_analysis'",
+                        (
+                            lead_receipt.run_id,
+                            json.dumps({"run_id": lead_receipt.run_id, "error": err_msg}, ensure_ascii=False),
+                            utc_now_iso(),
+                            dispatch_id,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE dispatch_steps SET status = 'cancelled', updated_at = ? WHERE dispatch_id = ? AND step_key = 'async_cross_review'",
+                        (utc_now_iso(), dispatch_id),
+                    )
+                    return self._finalize_real_response(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        req_key=req_key,
+                        project_id=project["id"],
+                        task_id=task["id"],
+                        plan_version=plan_version,
+                        goal=goal,
+                    )
+
+            # Lead Agent succeeded! Immediately publish Lead's draft so user can read it while Reviewer runs!
+            now_mid = utc_now_iso()
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE dispatch_steps SET status = 'completed', run_id = ?, output_json = ?, updated_at = ? WHERE dispatch_id = ? AND step_key = 'lead_analysis'",
+                    (
+                        lead_receipt.run_id,
+                        json.dumps(
+                            {
+                                "run_id": lead_receipt.run_id,
+                                "output_sha256": lead_receipt.output_sha256,
+                                "answer": lead_receipt.answer_text,
+                                "model": lead_receipt.model_id,
+                                "summary": lead_receipt.answer_text[:260],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        now_mid,
+                        dispatch_id,
+                    ),
+                )
+
+                if reviewer_id is None:
+                    sole_summary = {
+                        "headline": f"已完成主 Agent（{lead_name}）分析 · 待第二 Agent 独立核对",
+                        "conclusion": lead_receipt.answer_text,
+                        "lead_answer": lead_receipt.answer_text,
+                        "lead_agent_id": lead_id,
+                        "reviewer_agent_id": None,
+                        "author_run_id": lead_receipt.run_id,
+                        "author_session_id": author_sess,
+                        "reviewer_run_id": None,
+                        "agents_invoked": [lead_id],
+                        "is_test_stub": lead_receipt.is_test_stub,
+                        "independent_review_passed": False,
+                        "review_status": "待独立复核（缺少第二审核方）",
+                        "limitations": [f"当前仅 {lead_name} 已通过隔离抽检，禁止单方自审；在设置中完成第二 Agent（如 Codex）隔离抽检后即可自动异步交叉核对。"],
+                    }
+                    self._update_dispatch_row_in_tx(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        lead_agent_id=lead_id,
+                        status="pending_independent_review",
+                        provenance_status="live_stub_verified" if lead_receipt.is_test_stub else "live_agent_response",
+                        execution_status="author_submitted",
+                        review_status="pending_independent_review",
+                        release_status="blocked",
+                        progress_summary=f"主 Agent（{lead_name}）已完成分析（run_id={lead_receipt.run_id}），等待第二 Agent 独立核对。",
+                        summary=sole_summary,
+                        unverified=["缺少独立第二审核方，未完成交叉核对"],
+                    )
+                    return self._finalize_real_response(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        req_key=req_key,
+                        project_id=project["id"],
+                        task_id=task["id"],
+                        plan_version=plan_version,
+                        goal=goal,
+                    )
+
+                # Publish intermediate draft while launching async independent reviewer!
+                mid_summary = {
+                    "headline": f"{lead_name} 已给出初版结论 · 正在由 {reviewer_name} 异步独立核对…",
+                    "conclusion": lead_receipt.answer_text,
+                    "lead_answer": lead_receipt.answer_text,
+                    "lead_draft_ready": True,
+                    "lead_agent_id": lead_id,
+                    "reviewer_agent_id": reviewer_id,
+                    "author_run_id": lead_receipt.run_id,
+                    "author_session_id": author_sess,
+                    "reviewer_run_id": None,
+                    "agents_invoked": [lead_id, reviewer_id],
+                    "is_test_stub": lead_receipt.is_test_stub,
+                    "independent_review_passed": False,
+                    "review_status": f"{reviewer_name} 异步核对中…",
+                    "limitations": [f"以上为主 Agent（{lead_name}）初版分析，{reviewer_name} 正在独立会话中交叉核验，结果尚未定稿。"],
+                }
+                self._update_dispatch_row_in_tx(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    lead_agent_id=lead_id,
+                    status="running",
+                    provenance_status="live_stub_verified" if lead_receipt.is_test_stub else "live_multi_agent_verified",
+                    execution_status="cross_checking",
+                    review_status="in_progress",
+                    release_status="blocked",
+                    progress_summary=f"主 Agent（{lead_name}）已完成初稿，正在由 {reviewer_name} 异步独立核对…",
+                    summary=mid_summary,
+                    unverified=[f"等待 {reviewer_name} 完成异步独立核对"],
+                )
+                conn.execute(
+                    "UPDATE dispatch_steps SET status = 'running', output_json = ?, updated_at = ? WHERE dispatch_id = ? AND step_key = 'async_cross_review'",
+                    (json.dumps({"status": "running", "lead_run_id": lead_receipt.run_id}, ensure_ascii=False), now_mid, dispatch_id),
+                )
+
+            # --- Stage 2: Async Independent Reviewer cross-checks against workspace ---
+            if _is_cancelled():
+                with self.db.readonly() as conn:
+                    return self._finalize_real_response(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        req_key=req_key,
+                        project_id=project["id"],
+                        task_id=task["id"],
+                        plan_version=plan_version,
+                        goal=goal,
+                    )
+
+            # Collect bounded read-only text excerpts from authorized_root so independent reviewer
+            # can ALWAYS verify primary files verbatim even when shell execution is denied!
+            text_exts = {".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".py", ".csv", ".tex", ".c", ".cpp", ".h", ".sh", ".ps1"}
+            excerpt_parts: list[str] = []
+            budget_chars = 14000
+            root_path = Path(project["authorized_root"])
+            for rel in workspace_files[:25]:
+                if budget_chars <= 0:
+                    break
+                fp = root_path / rel
+                if fp.suffix.lower() not in text_exts:
+                    continue
+                try:
+                    raw_txt = fp.read_text(encoding="utf-8", errors="replace")
+                    f_sha = sha256_file(fp)[:12]
+                    chunk = raw_txt[: min(len(raw_txt), budget_chars, 4000)]
+                    budget_chars -= len(chunk)
+                    excerpt_parts.append(f"=== 文件: {rel} (sha256: {f_sha}) ===\n{chunk}")
+                except OSError:
+                    continue
+            excerpts_block = "\n\n".join(excerpt_parts) if excerpt_parts else "（目录中无可读文本/配置/数据文件摘录）"
+
+            rev_prompt = (
+                f"你是 MIRA 科研协作工作台的独立审核员（Independent Reviewer: {reviewer_name}）。\n"
+                f"用户原始问题：{goal}\n\n"
+                f"授权目录原始文件只读摘录（服务端直接读取并附带 SHA-256，无需尝试启动浏览器或外部工具）：\n"
+                f"{excerpts_block}\n\n"
+                f"主 Agent（{lead_name}，run_id={lead_receipt.run_id}）给出的初版结论如下：\n"
+                f"---\n{lead_receipt.answer_text}\n---\n\n"
+                "请基于上述授权目录原始文件独立复核主 Agent 的结论、数值/阈值依据与前提假设是否准确、无编造、无遗漏。\n"
+                "要求：\n"
+                "1. 第一行必须严格以以下三种裁决标签之一开头：`VERDICT: PASS`、`VERDICT: REVISE` 或 `VERDICT: DISSENT`。\n"
+                "2. 随后简洁分点说明：独立核查确认一致之处、发现的偏差/风险/缺失依据，以及是否需要研究者进一步确认。"
+            )
+            rev_receipt = executor.execute_stdio_turn(
+                project_id=project["id"],
+                task_id=task["id"],
+                session_id=reviewer_sess,
+                agent_id=reviewer_id,
+                bound_role="reviewer",
+                cwd=project["authorized_root"],
+                prompt=rev_prompt,
+                dispatch_id=dispatch_id,
+                permission_decision="deny",
+                timeout_s=180.0,
+            )
+
+            if rev_receipt.status == "cancelled" or _is_cancelled():
+                with self.db.transaction() as conn:
+                    summary = {
+                        "headline": "异步核对已取消（仅保留主 Agent 初稿，未通过复核）",
+                        "conclusion": lead_receipt.answer_text,
+                        "lead_answer": lead_receipt.answer_text,
+                        "lead_agent_id": lead_id,
+                        "reviewer_agent_id": reviewer_id,
+                        "author_run_id": lead_receipt.run_id,
+                        "reviewer_run_id": rev_receipt.run_id,
+                        "agents_invoked": [lead_id, reviewer_id],
+                        "independent_review_passed": False,
+                        "review_status": "已取消",
+                    }
+                    self._update_dispatch_row_in_tx(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        lead_agent_id=lead_id,
+                        status="cancelled",
+                        provenance_status="live_stub_verified" if (lead_receipt.is_test_stub or rev_receipt.is_test_stub) else "live_agent_response",
+                        execution_status="cancelled",
+                        review_status="unverified",
+                        release_status="blocked",
+                        progress_summary="异步核对已取消，迟到结果未采纳。",
+                        summary=summary,
+                    )
+                    conn.execute(
+                        "UPDATE dispatch_steps SET status = 'cancelled', run_id = ?, updated_at = ? WHERE dispatch_id = ? AND step_key = 'async_cross_review'",
+                        (rev_receipt.run_id, utc_now_iso(), dispatch_id),
+                    )
+                    return self._finalize_real_response(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        req_key=req_key,
+                        project_id=project["id"],
+                        task_id=task["id"],
+                        plan_version=plan_version,
+                        goal=goal,
+                    )
+
+            is_stub = bool(lead_receipt.is_test_stub or rev_receipt.is_test_stub)
+            prov_st = "live_stub_verified" if is_stub else "live_multi_agent_verified"
+
+            if not rev_receipt.ok or not rev_receipt.answer_text:
+                rev_err = rev_receipt.error or f"独立核对运行失败（{rev_receipt.status}）"
+                with self.db.transaction() as conn:
+                    summary = {
+                        "headline": f"{lead_name} 已给出初稿，但 {reviewer_name} 异步核对失败（未通过复核）",
+                        "conclusion": lead_receipt.answer_text,
+                        "lead_answer": lead_receipt.answer_text,
+                        "reviewer_notes": f"独立审核执行失败：{rev_err}",
+                        "lead_agent_id": lead_id,
+                        "reviewer_agent_id": reviewer_id,
+                        "author_run_id": lead_receipt.run_id,
+                        "author_session_id": author_sess,
+                        "reviewer_run_id": rev_receipt.run_id,
+                        "reviewer_session_id": reviewer_sess,
+                        "agents_invoked": [lead_id, reviewer_id],
+                        "is_test_stub": is_stub,
+                        "independent_review_passed": False,
+                        "review_status": "独立核对失败",
+                        "limitations": [f"独立核对未能完成（{rev_err}），禁止标为已核验通过。"],
+                    }
+                    self._update_dispatch_row_in_tx(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        lead_agent_id=lead_id,
+                        status="failed",
+                        provenance_status=prov_st,
+                        execution_status="review_failed",
+                        review_status="failed",
+                        release_status="blocked",
+                        progress_summary=f"主 Agent 已完成初稿，但 {reviewer_name} 异步核对失败。",
+                        summary=summary,
+                        unverified=[rev_err],
+                    )
+                    conn.execute(
+                        "UPDATE dispatch_steps SET status = 'failed', run_id = ?, output_json = ?, updated_at = ? WHERE dispatch_id = ? AND step_key = 'async_cross_review'",
+                        (rev_receipt.run_id, json.dumps({"run_id": rev_receipt.run_id, "error": rev_err}, ensure_ascii=False), utc_now_iso(), dispatch_id),
+                    )
+                    return self._finalize_real_response(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        req_key=req_key,
+                        project_id=project["id"],
+                        task_id=task["id"],
+                        plan_version=plan_version,
+                        goal=goal,
+                    )
+
+            verdict = self._parse_general_review_verdict(rev_receipt.answer_text)
+            passed = verdict == "pass"
+            now_end = utc_now_iso()
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE dispatch_steps SET status = ?, run_id = ?, output_json = ?, updated_at = ? WHERE dispatch_id = ? AND step_key = 'async_cross_review'",
+                    (
+                        "completed" if passed else "rejected_revision",
+                        rev_receipt.run_id,
+                        json.dumps(
+                            {
+                                "run_id": rev_receipt.run_id,
+                                "verdict": verdict,
+                                "passed": passed,
+                                "output_sha256": rev_receipt.output_sha256,
+                                "review_text": rev_receipt.answer_text,
+                                "summary": rev_receipt.answer_text[:280],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        now_end,
+                        dispatch_id,
+                    ),
+                )
+                if passed:
+                    final_summary = {
+                        "headline": f"已完成 {lead_name} 分析与 {reviewer_name} 异步独立核对（一致通过）",
+                        "conclusion": lead_receipt.answer_text,
+                        "lead_answer": lead_receipt.answer_text,
+                        "reviewer_notes": rev_receipt.answer_text,
+                        "correction_trace": f"主 Agent {lead_name}（{lead_receipt.run_id}）起草 → 独立审核方 {reviewer_name}（{rev_receipt.run_id}）在独立只读会话中异步核查通过（VERDICT: PASS）。",
+                        "lead_agent_id": lead_id,
+                        "reviewer_agent_id": reviewer_id,
+                        "author_run_id": lead_receipt.run_id,
+                        "author_session_id": author_sess,
+                        "reviewer_run_id": rev_receipt.run_id,
+                        "reviewer_session_id": reviewer_sess,
+                        "agents_invoked": [lead_id, reviewer_id],
+                        "is_test_stub": is_stub,
+                        "independent_review_passed": True,
+                        "review_status": "双 Agent 异步独立核对通过",
+                        "limitations": (
+                            ["受控协议测试桩双端运行验证（非商用外部模型），禁止直接标为已核实科研结论。"]
+                            if is_stub
+                            else ["以上结论已经主 Agent 与独立审核 Agent 交叉核查，关键物理参数与正式发布仍以研究者最终确认为准。"]
+                        ),
+                    }
+                    self._update_dispatch_row_in_tx(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        lead_agent_id=lead_id,
+                        status="completed",
+                        provenance_status=prov_st,
+                        execution_status="completed",
+                        review_status="independent_review_passed",
+                        release_status="not_requested",
+                        progress_summary=f"主 Agent（{lead_name}）与独立审核方（{reviewer_name}）已完成异步交叉核对并一致通过。",
+                        summary=final_summary,
+                        unverified=[],
+                    )
+                else:
+                    dissent_items = [
+                        {
+                            "agent_id": reviewer_id,
+                            "role": "reviewer",
+                            "verdict": verdict,
+                            "summary": rev_receipt.answer_text,
+                        }
+                    ]
+                    final_summary = {
+                        "headline": f"{reviewer_name} 异步核对提出异议/修订建议（未自动通过）",
+                        "conclusion": lead_receipt.answer_text,
+                        "lead_answer": lead_receipt.answer_text,
+                        "reviewer_notes": rev_receipt.answer_text,
+                        "lead_agent_id": lead_id,
+                        "reviewer_agent_id": reviewer_id,
+                        "author_run_id": lead_receipt.run_id,
+                        "author_session_id": author_sess,
+                        "reviewer_run_id": rev_receipt.run_id,
+                        "reviewer_session_id": reviewer_sess,
+                        "agents_invoked": [lead_id, reviewer_id],
+                        "is_test_stub": is_stub,
+                        "independent_review_passed": False,
+                        "fake_pass_blocked": True,
+                        "review_status": f"存在核对异议（{verdict.upper()}）",
+                        "limitations": [f"{reviewer_name} 未签发通过（{verdict.upper()}），请对照下方双方意见进一步补充依据或人工裁决。"],
+                    }
+                    self._update_dispatch_row_in_tx(
+                        conn,
+                        dispatch_id=dispatch_id,
+                        lead_agent_id=lead_id,
+                        status="awaiting_decision",
+                        provenance_status=prov_st,
+                        execution_status="review_dissent",
+                        review_status="dissent_unresolved",
+                        release_status="blocked",
+                        progress_summary=f"{reviewer_name} 异步核对提出异议（{verdict.upper()}），已阻止自动通过，等待研究者确认。",
+                        summary=final_summary,
+                        dissent=dissent_items,
+                        unverified=[f"独立审核方（{reviewer_name}）提出异议：{verdict.upper()}"],
+                    )
+                return self._finalize_real_response(
+                    conn,
+                    dispatch_id=dispatch_id,
+                    req_key=req_key,
+                    project_id=project["id"],
+                    task_id=task["id"],
+                    plan_version=plan_version,
+                    goal=goal,
+                )
+
+        if async_mode:
+            t = threading.Thread(target=_run_pipeline, name=f"mira-dispatch-{dispatch_id}", daemon=True)
+            t.start()
+            initial_resp["async_started"] = True
+            return initial_resp
+
+        return _run_pipeline()
+
     def _execute_real_workspace_dispatch(
         self,
         *,
@@ -1192,12 +1923,14 @@ class DispatchEngine:
         plan_version: int,
         goal: str,
         mode: str,
-        pinned_agent_id: str | None,
-        avail_list: list[str],
-        profiles: dict[str, dict[str, Any]],
-        input_files: list[str] | None,
-        input_pointer: str | None,
+        lead_agent_id: str | None = None,
+        pinned_agent_id: str | None = None,
+        avail_list: list[str] = [],
+        profiles: dict[str, dict[str, Any]] = {},
+        input_files: list[str] | None = None,
+        input_pointer: str | None = None,
         expected_sha256: str | None = None,
+        async_mode: bool = False,
     ) -> dict[str, Any]:
         executor = LiveAgentExecutor(self.db)
 
@@ -1336,6 +2069,40 @@ class DispatchEngine:
                     plan_version=plan_version,
                     goal=goal,
                 )
+
+        # ------------------------------------------------------------------
+        # 1.5 ROUTE GENERAL REAL RESEARCH TASKS -> LEAD AGENT + ASYNC CROSS-CHECK
+        # (While keeping 100% strict dual-window & empty/DSNB scientific guards!)
+        # ------------------------------------------------------------------
+        hints = self._extract_explicit_target_hints(goal)
+        is_dw_intent = self._is_dual_window_intent(goal)
+        has_explicit_dw_selector = bool(input_files) or bool(input_pointer and input_pointer.strip())
+        has_explicit_target_hint = bool(hints["files"] or hints["pointers"] or hints["samples"])
+        workspace_files = self._scan_workspace_manifest(project["authorized_root"], limit=60)
+        is_unrelated_dsnb_guard = "dsnb" in goal.lower()
+
+        should_use_dual_window_track = (
+            is_dw_intent
+            or has_explicit_dw_selector
+            or has_explicit_target_hint
+            or is_unrelated_dsnb_guard
+            or len(workspace_files) == 0
+        )
+        if not should_use_dual_window_track:
+            return self._execute_general_research_dispatch(
+                dispatch_id=dispatch_id,
+                req_key=req_key,
+                project=project,
+                task=task,
+                main_session_id=main_session_id,
+                plan_version=plan_version,
+                goal=goal,
+                lead_agent_id=lead_agent_id,
+                avail_list=avail_list,
+                profiles=profiles,
+                workspace_files=workspace_files,
+                async_mode=async_mode,
+            )
 
         # ------------------------------------------------------------------
         # 2. UNAMBIGUOUS INPUT & SAMPLE TARGET RESOLUTION (Codex P0-1)

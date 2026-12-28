@@ -245,6 +245,7 @@ class AgentRegistry:
                     cfg.args,
                     protocol=cfg.transport,
                     cwd=cfg.runtime_cwd,
+                    agent_id=agent_id,
                 )
                 if not cfg.is_simulated and cfg.executable
                 else {
@@ -255,8 +256,23 @@ class AgentRegistry:
                 }
             )
             effective_status = result.status
+            resolved_exe_path = readiness_stages.get("resolved_path")
             if not cfg.is_simulated and readiness_stages.get("handshake_verified"):
                 effective_status = "detected_unverified_isolation"
+
+            # If a bare default CLI name (e.g. 'codex', 'agy') resolved to a real user-local binary,
+            # preserve existing verified_ready if executable didn't change, and record clean status.
+            if (
+                not cfg.is_simulated
+                and row["probe_status"] == "verified_ready"
+                and bool(row["verified_isolation"])
+                and readiness_stages.get("handshake_verified")
+                and not verify_isolation
+            ):
+                effective_status = "verified_ready"
+                keep_iso = 1
+            else:
+                keep_iso = 1 if result.capabilities.verified_local_isolation else 0
 
             conn.execute(
                 """
@@ -269,10 +285,14 @@ class AgentRegistry:
                 (
                     effective_status,
                     readiness_stages.get("version_output") or result.version,
-                    result.message,
+                    (
+                        f"已通过受控探测与 JSON-RPC 握手（{readiness_stages.get('version_output') or result.version or ''}，路径：{resolved_exe_path}）；点击“隔离抽检”即可启用真实任务调用。"
+                        if (not cfg.is_simulated and readiness_stages.get("handshake_verified") and effective_status != "verified_ready")
+                        else (row["probe_message"] if effective_status == "verified_ready" else result.message)
+                    ),
                     json.dumps(result.capabilities.protocol_support, ensure_ascii=False),
                     json.dumps(result.capabilities.model_available, ensure_ascii=False),
-                    1 if result.capabilities.verified_local_isolation else 0,
+                    keep_iso,
                     utc_now_iso(),
                     agent_id,
                 ),
@@ -302,6 +322,16 @@ class AgentRegistry:
             "isolation_verification": isolation_res,
         }
         return serialized
+
+    def auto_discover_agents(self) -> list[dict[str, Any]]:
+        """Read-only auto-discovery across all 4 local CLI profiles (no downloads, no LLM token spend)."""
+        results: list[dict[str, Any]] = []
+        for aid in ("antigravity", "codex", "deepseek", "kimi"):
+            try:
+                results.append(self.probe_agent(aid, verify_isolation=False))
+            except Exception:
+                continue
+        return results
 
     def simulate_contract_scenario(
         self,

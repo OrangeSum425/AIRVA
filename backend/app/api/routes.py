@@ -118,6 +118,7 @@ class SessionTurnRequest(BaseModel):
 class DispatchRequest(BaseModel):
     goal_text: str
     mode: str = "auto_dispatch"  # 'auto_dispatch' | 'direct_agent'
+    lead_agent_id: str | None = None
     pinned_agent_id: str | None = None
     available_agent_ids: list[str] | None = None
     scenario: str = "auto"
@@ -125,6 +126,7 @@ class DispatchRequest(BaseModel):
     input_pointer: str | None = None
     expected_sha256: str | None = None
     confirm_dispatch_id: str | None = None
+    async_mode: bool = False
     request_id: str | None = None
 
 
@@ -736,6 +738,7 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
                 task_id,
                 goal_text=body.goal_text,
                 mode=body.mode,
+                lead_agent_id=body.lead_agent_id,
                 pinned_agent_id=body.pinned_agent_id,
                 available_agent_ids=body.available_agent_ids,
                 scenario=body.scenario,
@@ -743,6 +746,7 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
                 input_pointer=body.input_pointer,
                 expected_sha256=body.expected_sha256,
                 confirm_dispatch_id=body.confirm_dispatch_id,
+                async_mode=body.async_mode,
                 idempotency_key=body.request_id,
             )
         except ActionError as exc:
@@ -935,6 +939,15 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/agents/auto-discover")
+    def auto_discover_agents() -> dict[str, Any]:
+        discovered = active()["registry"].auto_discover_agents()
+        return {
+            "ok": True,
+            "discovered": discovered,
+            "agents": active()["registry"].list_agents(),
+        }
 
     @router.post("/agents/{agent_id}/probe")
     def probe_agent(agent_id: str, verify_isolation: bool = Query(default=False)) -> dict[str, Any]:

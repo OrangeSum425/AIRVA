@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import 'katex/dist/katex.min.css';
 import './styles/workbench.css';
 import App from './App';
+import { I18nProvider } from './i18n';
 
 class RootErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -89,7 +90,9 @@ class RootErrorBoundary extends React.Component<
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <RootErrorBoundary>
-      <App />
+      <I18nProvider>
+        <App />
+      </I18nProvider>
     </RootErrorBoundary>
   </React.StrictMode>
 );

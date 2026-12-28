@@ -331,6 +331,7 @@ export const api = {
     body: {
       goal_text: string;
       mode?: 'auto_dispatch' | 'direct_agent';
+      lead_agent_id?: string | null;
       pinned_agent_id?: string | null;
       available_agent_ids?: string[];
       scenario?: string;
@@ -338,6 +339,7 @@ export const api = {
       input_pointer?: string | null;
       expected_sha256?: string | null;
       confirm_dispatch_id?: string | null;
+      async_mode?: boolean;
       request_id?: string;
     }
   ) {
@@ -566,6 +568,13 @@ export const api = {
         method: 'PUT',
         body: JSON.stringify(body),
       }
+    );
+  },
+
+  autoDiscoverAgents() {
+    return request<{ ok: boolean; discovered: AgentProfile[]; agents: AgentProfile[] }>(
+      '/api/agents/auto-discover',
+      { method: 'POST' }
     );
   },
 

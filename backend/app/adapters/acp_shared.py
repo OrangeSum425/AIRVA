@@ -25,6 +25,7 @@ from .base import (
     ProbeResult,
     SessionHandle,
 )
+from .discovery import resolve_agent_executable
 
 
 class SharedACPAdapter(AgentAdapter):
@@ -58,9 +59,9 @@ class SharedACPAdapter(AgentAdapter):
         if not executable or not executable.strip():
             return False, None, "未配置本地可执行程序路径"
 
-        resolved = shutil.which(executable) if not Path(executable).is_absolute() else (executable if Path(executable).exists() else None)
+        resolved = resolve_agent_executable(self.adapter_id, executable)
         if not resolved:
-            return False, None, f"未检测到程序 '{executable}'（仅检查本机 PATH/配置路径，不自动下载或安装）"
+            return False, None, f"未检测到程序 '{executable}'（已检查本机 PATH 与常见本地安装目录，不自动下载或安装）"
 
         if runtime_cwd and not Path(runtime_cwd).exists():
             return False, None, f"已找到程序 '{executable}'，但配置的运行目录不存在：{runtime_cwd}"
@@ -70,14 +71,18 @@ class SharedACPAdapter(AgentAdapter):
                 [resolved, "--version"],
                 capture_output=True,
                 text=True,
-                timeout=3.0,
+                timeout=4.0,
                 shell=False,
                 cwd=runtime_cwd or None,
-                env={k: v for k, v in os.environ.items() if k in {"PATH", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE"}},
+                env={
+                    k: v
+                    for k, v in os.environ.items()
+                    if k in {"PATH", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"}
+                },
             )
             out = (proc.stdout or proc.stderr or "").strip().splitlines()
             ver = out[0][:80] if out else "detected (no version string)"
-            return True, ver, f"本机检测到可执行程序（{ver}）；M0 未启动实连握手，本机隔离状态：未验证"
+            return True, ver, f"本机已检测到可执行程序（{ver}，路径：{resolved}）；请点击“隔离抽检”完成握手验证"
         except Exception as exc:
             return True, None, f"检测到程序 '{executable}'，但读取版本超时/失败（{type(exc).__name__}）；未启动真实会话"
 

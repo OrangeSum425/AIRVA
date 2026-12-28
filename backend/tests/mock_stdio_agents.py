@@ -202,6 +202,23 @@ def _compute_real_task_reply(
     if "23 plus 19" in low or "23 + 19" in low or "23+19" in low:
         return "42"
 
+    # General real-workspace multi-agent research stub (Lead + Async Independent Cross-Check)
+    if "主研究员" in prompt_text or "lead agent" in low:
+        return (
+            f"[{mode}] 已核查授权目录文件，建议先按基准脚本与标定分布复核阈值设定，"
+            "并明确标注当前仅基于目录既有参数（待独立审核方交叉验证）。"
+        )
+    if "独立审核员" in prompt_text or "independent reviewer" in low:
+        if "--reject-review" in flags:
+            return (
+                "VERDICT: DISSENT\n"
+                "- 独立核查发现：初版阈值设定缺少本底误触发率扫描依据，建议补充扫描曲线后再定稿。"
+            )
+        return (
+            "VERDICT: PASS\n"
+            "- 独立核查一致：已对照授权目录真实文件复核主 Agent 引用与阈值推导，未发现编造数值。"
+        )
+
     return f"stub-{mode} reply (decision={decision})"
 
 
@@ -287,6 +304,8 @@ def main() -> int:
                 prompt_text.startswith("{")
                 or "23 plus 19" in prompt_text.lower()
                 or "23 + 19" in prompt_text.lower()
+                or "主研究员" in prompt_text
+                or "独立审核员" in prompt_text
             )
             send({
                 "jsonrpc": "2.0",
@@ -348,6 +367,8 @@ def main() -> int:
                 prompt_text.startswith("{")
                 or "23 plus 19" in prompt_text.lower()
                 or "23 + 19" in prompt_text.lower()
+                or "主研究员" in prompt_text
+                or "独立审核员" in prompt_text
             )
             send({
                 "jsonrpc": "2.0",

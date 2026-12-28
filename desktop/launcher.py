@@ -856,6 +856,48 @@ def run_desktop_smoke(
         time.sleep(0.45)
         snap("10_results_figure_light")
 
+        # 7b. 6-language UI switch (zh-CN / en / fr / ja / it / de) while sidebar is visible
+        i18n_res = js("""(() => {
+            const sel = document.querySelector('[data-testid="rail-language-select"]');
+            if (!sel) return { ok: false, reason: 'missing_select' };
+            return { ok: true, optionCount: sel.options.length, codes: Array.from(sel.options).map(o => o.value) };
+        })()""")
+        lang_ok = bool(i18n_res and i18n_res.get("ok") and i18n_res.get("optionCount") == 6)
+        if lang_ok:
+            js("""(() => {
+                const sel = document.querySelector('[data-testid="rail-language-select"]');
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+                setter.call(sel, 'en');
+                sel.dispatchEvent(new Event('change', { bubbles: true }));
+            })()""")
+            time.sleep(0.25)
+            en_txt = js("document.querySelector('[data-testid=\"nav-overview\"]')?.innerText || ''")
+            js("""(() => {
+                const sel = document.querySelector('[data-testid="rail-language-select"]');
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+                setter.call(sel, 'ja');
+                sel.dispatchEvent(new Event('change', { bubbles: true }));
+            })()""")
+            time.sleep(0.25)
+            ja_txt = js("document.querySelector('[data-testid=\"nav-overview\"]')?.innerText || ''")
+            js("""(() => {
+                const sel = document.querySelector('[data-testid="rail-language-select"]');
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+                setter.call(sel, 'zh-CN');
+                sel.dispatchEvent(new Event('change', { bubbles: true }));
+            })()""")
+            time.sleep(0.2)
+            i18n_detail = {
+                "optionCount": i18n_res.get("optionCount"),
+                "codes": i18n_res.get("codes"),
+                "enLabel": en_txt,
+                "jaLabel": ja_txt,
+            }
+            lang_ok = (en_txt.strip() == "Overview") and (ja_txt.strip() == "概要")
+        else:
+            i18n_detail = i18n_res
+        record("R2_10_i18n_six_languages", bool(lang_ok), i18n_detail)
+
         # 8. Narrow Window (960x700) Verification — BOTH rails collapse & full scientific figure visible above the fold!
         window.resize(960, 700)
         time.sleep(0.55)
@@ -918,7 +960,10 @@ def run_desktop_smoke(
         (capture_dir / "desktop_smoke_report.json").write_text(
             json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-    print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+    try:
+        print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
+    except Exception:
+        pass
     window.destroy()
 
 

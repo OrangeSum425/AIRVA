@@ -1178,3 +1178,77 @@ def test_codex_5cb_s2_c10_v01_v03_s03_isolation_fail_and_s05_real_rpc_timeout(re
         assert elapsed < 0.55, f"RPC timeout took {elapsed:.3f}s, expected < 0.55s"
     finally:
         rpc.close()
+
+
+def test_general_research_question_async_lead_and_independent_cross_check(real_env):
+    """Real non-empty research projects asking general questions (e.g. threshold calibration)
+    invoke Lead Agent (e.g. Neon) + Async Independent Reviewer (e.g. Codex) instead of blocking
+    with a misleading dual-window JSON error, while keeping empty-project & dissent guards strict."""
+    import time
+
+    _, client, headers, _, tmp_path = real_env
+    proj_dir = tmp_path / "proj_threshold"
+    proj_dir.mkdir()
+    (proj_dir / "threshold_notes.md").write_text(
+        "# Threshold Calibration\nCandidate A: 3.5 PE (dark 0.018 Hz).\nCandidate B: 4.0 PE (dark 0.004 Hz).\n",
+        encoding="utf-8",
+    )
+    p = client.post("/api/projects", headers=headers, json={"name": "阈值标定", "authorized_root": str(proj_dir)}).json()["project"]
+    t = client.post(f"/api/projects/{p['id']}/tasks", headers=headers, json={"title": "阈值确认"}).json()["task"]
+
+    # 1. With 0 verified agents -> honest blocked_unavailable (NOT misleading dual-window JSON error!)
+    r0 = client.post(
+        f"/api/tasks/{t['id']}/dispatch",
+        headers=headers,
+        json={"goal_text": "确认一下阈值应该设定为多少"},
+    ).json()["state"]
+    assert r0["status"] == "blocked_unavailable"
+    assert "双窗占有数" not in json.dumps(r0["final_summary"], ensure_ascii=False)
+    assert r0["final_summary"].get("blocked_reason")
+
+    # 2. Configure 2 verified live stubs (slow reviewer to observe mid-flight cross_checking!) -> async PASS!
+    _configure_and_verify_stub(client, headers, "antigravity", ["acp", "--delay-ms=120"])
+    _configure_and_verify_stub(client, headers, "codex", ["codex", "--delay-ms=450"])
+
+    r_start = client.post(
+        f"/api/tasks/{t['id']}/dispatch",
+        headers=headers,
+        json={"goal_text": "确认一下阈值应该设定为多少", "lead_agent_id": "antigravity", "async_mode": True},
+    ).json()
+    assert r_start["async_started"] is True
+    assert r_start["state"]["status"] == "running"
+    assert r_start["state"]["lead_agent_id"] == "antigravity"
+
+    saw_cross_checking = False
+    final_st = None
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        cur = client.get(f"/api/tasks/{t['id']}/dispatch").json()["latest"]
+        if cur["execution_status"] == "cross_checking":
+            saw_cross_checking = True
+            assert cur["final_summary"].get("lead_draft_ready") is True
+            assert cur["final_summary"].get("lead_answer")
+        if cur["status"] != "running":
+            final_st = cur
+            break
+        time.sleep(0.06)
+
+    assert saw_cross_checking is True, "Expected intermediate cross_checking state with Lead draft visible"
+    assert final_st is not None
+    assert final_st["status"] == "completed"
+    assert final_st["final_summary"]["independent_review_passed"] is True
+    assert final_st["final_summary"]["author_run_id"] != final_st["final_summary"]["reviewer_run_id"]
+    assert "VERDICT: PASS" in final_st["final_summary"]["reviewer_notes"]
+
+    # 3. Reviewer dissent (--reject-review) MUST block automatic pass and surface dissent honestly!
+    _configure_and_verify_stub(client, headers, "codex", ["codex", "--reject-review"])
+    r_dissent = client.post(
+        f"/api/tasks/{t['id']}/dispatch",
+        headers=headers,
+        json={"goal_text": "确认一下阈值应该设定为多少", "lead_agent_id": "antigravity", "async_mode": False},
+    ).json()["state"]
+    assert r_dissent["status"] == "awaiting_decision"
+    assert r_dissent["final_summary"]["independent_review_passed"] is False
+    assert r_dissent["final_summary"]["fake_pass_blocked"] is True
+    assert len(r_dissent["dissent"]) == 1
+    assert "VERDICT: DISSENT" in r_dissent["final_summary"]["reviewer_notes"]

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   FolderOpen,
   FolderPlus,
+  Globe,
   HelpCircle,
   History,
   Image as ImageIcon,
@@ -28,6 +29,7 @@ import {
 } from 'lucide-react';
 import { api } from './api/client';
 import { getDesktopBridge } from './api/desktopBridge';
+import { LOCALE_OPTIONS, useI18n, type LocaleCode } from './i18n';
 import { ChatView } from './components/ChatView';
 import { FigureViewer } from './components/FigureViewer';
 import { FindingModal } from './components/FindingModal';
@@ -64,6 +66,7 @@ function resolveTheme(pref: ThemePreference): ThemeMode {
 }
 
 export function App() {
+  const { locale, setLocale, t } = useI18n();
   const [loading, setLoading] = useState(true);
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('real');
   const [dataDir, setDataDir] = useState('');
@@ -652,7 +655,7 @@ export function App() {
               >
                 <span className="rail-item-left">
                   <Plus size={15} />
-                  <span className="rail-item-text">新任务</span>
+                  <span className="rail-item-text">{t('nav.newTask')}</span>
                 </span>
               </button>
 
@@ -664,7 +667,7 @@ export function App() {
               >
                 <span className="rail-item-left">
                   <LayoutDashboard size={15} />
-                  <span className="rail-item-text">概览</span>
+                  <span className="rail-item-text">{t('nav.overview')}</span>
                 </span>
               </button>
 
@@ -679,7 +682,7 @@ export function App() {
               >
                 <span className="rail-item-left">
                   <Inbox size={15} />
-                  <span className="rail-item-text">待我处理</span>
+                  <span className="rail-item-text">{t('nav.inbox')}</span>
                 </span>
                 {pendingApprovals.length > 0 && (
                   <span className="rail-badge" data-testid="inbox-count-badge">
@@ -696,7 +699,7 @@ export function App() {
               >
                 <span className="rail-item-left">
                   <BookOpen size={15} />
-                  <span className="rail-item-text">科研记录</span>
+                  <span className="rail-item-text">{t('nav.records')}</span>
                 </span>
               </button>
             </div>
@@ -704,12 +707,12 @@ export function App() {
             {/* Projects & Main Tasks Only (Sub-agent sessions stay folded inside tasks!) */}
             <div>
               <div className="rail-section-header">
-                <span>项目</span>
+                <span>{t('nav.projects')}</span>
                 <button
                   type="button"
                   className="btn btn-icon btn-ghost"
                   style={{ width: 22, height: 22 }}
-                  title="打开本地项目目录"
+                  title={t('nav.openProjectTitle')}
                   data-testid="rail-add-project-btn"
                   onClick={() => setAddProjectOpen(true)}
                 >
@@ -719,7 +722,7 @@ export function App() {
 
               {projects.length === 0 ? (
                 <div style={{ padding: '6px 10px', fontSize: 12, color: 'var(--text-muted)' }}>
-                  暂无打开的本地项目
+                  {t('nav.noProjects')}
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
@@ -828,7 +831,7 @@ export function App() {
             </div>
           </div>
 
-          {/* Rail Footer: Settings + Quiet Workspace Mode Switch */}
+          {/* Rail Footer: Settings + 6-Language Switcher + Quiet Workspace Mode Switch */}
           <div className="mira-rail-footer">
             <button
               type="button"
@@ -838,12 +841,33 @@ export function App() {
             >
               <span className="rail-item-left">
                 <Settings size={15} />
-                <span className="rail-item-text">设置</span>
+                <span className="rail-item-text">{t('nav.settings')}</span>
               </span>
             </button>
 
+            <div className="workspace-mode-switch" style={{ paddingTop: 2, paddingBottom: 2 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Globe size={12} />
+                {t('nav.language')}
+              </span>
+              <select
+                className="select-clean"
+                data-testid="rail-language-select"
+                aria-label={t('nav.language')}
+                style={{ padding: '1px 6px', fontSize: 11.5, minWidth: 84 }}
+                value={locale}
+                onChange={(e) => setLocale(e.target.value as LocaleCode)}
+              >
+                {LOCALE_OPTIONS.map((opt) => (
+                  <option key={opt.code} value={opt.code}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <div className="workspace-mode-switch">
-              <span>{workspaceMode === 'demo' ? '离线示例空间' : '本地工作区'}</span>
+              <span>{workspaceMode === 'demo' ? t('nav.demoSpace') : t('nav.realSpace')}</span>
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
@@ -853,7 +877,7 @@ export function App() {
                   void handleSwitchWorkspaceMode(workspaceMode === 'demo' ? 'real' : 'demo')
                 }
               >
-                {workspaceMode === 'demo' ? '切回本地' : '体验示例'}
+                {workspaceMode === 'demo' ? t('nav.switchToReal') : t('nav.enterDemo')}
               </button>
             </div>
           </div>
@@ -884,12 +908,12 @@ export function App() {
             ) : (
               <span className="stage-title">
                 {activeView === 'overview'
-                  ? '工作台概览'
+                  ? t('overview.kicker')
                   : activeView === 'inbox'
-                  ? '待我处理'
+                  ? t('nav.inbox')
                   : activeView === 'records'
-                  ? '科研记录'
-                  : '设置'}
+                  ? t('nav.records')
+                  : t('nav.settings')}
               </span>
             )}
           </div>
@@ -904,7 +928,7 @@ export function App() {
                 onClick={() => navigateView('dispatch')}
               >
                 <Sparkles size={13} />
-                主对话
+                {t('tab.dispatch')}
               </button>
               <button
                 type="button"
@@ -913,7 +937,7 @@ export function App() {
                 onClick={() => navigateView('results')}
               >
                 <ImageIcon size={13} />
-                结果审图
+                {t('tab.results')}
                 {activeTask.artifact_count > 0 && (
                   <span className="pill" style={{ padding: '0 5px', fontSize: 10.5 }}>
                     {activeTask.artifact_count}
@@ -927,7 +951,7 @@ export function App() {
                 onClick={() => navigateView('chat')}
               >
                 <MessageSquare size={13} />
-                直接对话
+                {t('tab.chat')}
               </button>
               <button
                 type="button"
@@ -936,7 +960,7 @@ export function App() {
                 onClick={() => navigateView('history')}
               >
                 <History size={13} />
-                历史与导出
+                {t('tab.history')}
               </button>
               <button
                 type="button"
@@ -945,7 +969,7 @@ export function App() {
                 onClick={() => navigateView('project_settings')}
               >
                 <Settings2 size={13} />
-                项目设置
+                {t('tab.projectSettings')}
               </button>
             </nav>
           )}
@@ -964,11 +988,11 @@ export function App() {
                   }}
                 >
                   <Terminal size={13} />
-                  工作记录
+                  {t('topbar.activityLog')}
                 </button>
                 <button type="button" className="btn btn-sm" onClick={() => void handlePauseResume()}>
                   {taskState.task.state === 'PAUSED' ? <Play size={13} /> : <Pause size={13} />}
-                  {taskState.task.state === 'PAUSED' ? '恢复' : '暂停'}
+                  {taskState.task.state === 'PAUSED' ? t('topbar.resume') : t('topbar.pause')}
                 </button>
               </>
             )}
@@ -997,10 +1021,10 @@ export function App() {
                 <span className="mira-brand-mark" style={{ width: 28, height: 28, fontSize: 14 }}>
                   M
                 </span>
-                <span>MIRA · 科研协作工作台</span>
+                <span>MIRA · {t('onboard.badge')}</span>
               </div>
               <div style={{ fontSize: 15, color: 'var(--text-secondary)', lineHeight: 1.7 }}>
-                本地工作区当前保持干净，不含任何预置虚拟项目。您可以直接打开一个本地研究文件夹开始协作，或进入独立的离线示例空间体验完整多 Agent 协同、审批与审图核验。
+                {t('onboard.subtitle')}
               </div>
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', paddingTop: 4 }}>
                 <button
@@ -1010,7 +1034,16 @@ export function App() {
                   onClick={() => setAddProjectOpen(true)}
                 >
                   <FolderOpen size={15} />
-                  打开本地项目目录
+                  {t('onboard.openLocal')}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="onboarding-setup-agents-btn"
+                  onClick={() => navigateView('settings')}
+                >
+                  <Settings size={15} />
+                  {t('onboard.setupAgents')}
                 </button>
                 <button
                   type="button"
@@ -1019,7 +1052,7 @@ export function App() {
                   onClick={() => void handleSwitchWorkspaceMode('demo')}
                 >
                   <Sparkles size={15} />
-                  体验离线示例
+                  {t('onboard.enterDemo')}
                 </button>
               </div>
             </div>

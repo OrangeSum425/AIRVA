@@ -541,6 +541,12 @@ export interface DispatchFinalSummary {
   headline?: string;
   conclusion?: string;
   answer?: string;
+  lead_answer?: string;
+  reviewer_notes?: string;
+  lead_draft_ready?: boolean;
+  lead_agent_id?: string | null;
+  reviewer_agent_id?: string | null;
+  async_cross_check?: boolean;
   formula_tex?: string;
   correction_trace?: string;
   blocked_reason?: string;

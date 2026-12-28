@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from ..security import sanitize_payload
+from .discovery import resolve_agent_executable
 
 
 class StdioRPCError(RuntimeError):
@@ -73,8 +74,34 @@ class StdioJSONRPCClient:
         self.notifications: list[dict[str, Any]] = []
         self.permission_requests: list[dict[str, Any]] = []
 
-        allowed_keys = {"PATH", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "PYTHONUTF8", "COMSPEC"}
-        env = {k: v for k, v in os.environ.items() if k in allowed_keys}
+        allowed_keys_upper = {
+            "PATH",
+            "SYSTEMROOT",
+            "WINDIR",
+            "SYSTEMDRIVE",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "PROGRAMDATA",
+            "COMPUTERNAME",
+            "USERNAME",
+            "OS",
+            "PYTHONUTF8",
+            "COMSPEC",
+            "CODEX_HOME",
+            "GEMINI_API_KEY",
+            "SSL_CERT_FILE",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "ALL_PROXY",
+        }
+        env = {k: v for k, v in os.environ.items() if k.upper() in allowed_keys_upper}
         if extra_env:
             env.update(extra_env)
 
@@ -156,15 +183,65 @@ class StdioJSONRPCClient:
             raise StdioRPCError(f"读取运行时输出异常: {payload}")
         return json.loads(payload.strip())
 
-    def _handle_server_request(self, parsed: dict[str, Any], auto_permission_decision: str | None) -> None:
+    def _handle_server_request(
+        self,
+        parsed: dict[str, Any],
+        auto_permission_decision: str | None,
+        *,
+        codex_v2_approval: bool = False,
+    ) -> None:
         req_clean = sanitize_payload(parsed)
         self.permission_requests.append(req_clean)
         decision = auto_permission_decision or "deny"
-        reply = {
-            "jsonrpc": "2.0",
-            "id": parsed["id"],
-            "result": {"decision": decision, "outcome": "approved" if decision == "allow" else "denied"},
-        }
+        method = str(parsed.get("method") or "")
+        if codex_v2_approval and method in (
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+        ):
+            v2_dec = "accept" if decision in ("allow", "accept") else "decline"
+            reply = {"jsonrpc": "2.0", "id": parsed["id"], "result": {"decision": v2_dec}}
+        elif method == "session/request_permission" and isinstance(parsed.get("params"), dict) and "options" in parsed["params"]:
+            # Standard ACP request_permission reply format when options array is supplied.
+            # Prefer non-cancelling reject/deny option so the agent can continue answering via read_file!
+            opts = parsed["params"].get("options") or []
+            chosen_id = None
+            want_reject = decision not in ("allow", "accept")
+            if want_reject:
+                for pref in ("reject_once", "reject", "deny", "decline"):
+                    for o in opts:
+                        kind = str(o.get("kind") or o.get("optionId") or "").lower()
+                        if pref in kind:
+                            chosen_id = o.get("optionId")
+                            break
+                    if chosen_id:
+                        break
+            else:
+                for pref in ("allow_once", "allow", "accept"):
+                    for o in opts:
+                        kind = str(o.get("kind") or o.get("optionId") or "").lower()
+                        if pref in kind:
+                            chosen_id = o.get("optionId")
+                            break
+                    if chosen_id:
+                        break
+            if chosen_id:
+                reply = {
+                    "jsonrpc": "2.0",
+                    "id": parsed["id"],
+                    "result": {"outcome": {"outcome": "selected", "optionId": chosen_id}},
+                }
+            else:
+                reply = {
+                    "jsonrpc": "2.0",
+                    "id": parsed["id"],
+                    "result": {"outcome": {"outcome": "cancelled"}},
+                }
+        else:
+            reply = {
+                "jsonrpc": "2.0",
+                "id": parsed["id"],
+                "result": {"decision": decision, "outcome": "approved" if decision == "allow" else "denied"},
+            }
         assert self.proc.stdin is not None
         self.proc.stdin.write(json.dumps(reply, ensure_ascii=False) + "\n")
         self.proc.stdin.flush()
@@ -175,6 +252,7 @@ class StdioJSONRPCClient:
         params: dict[str, Any] | None = None,
         *,
         auto_permission_decision: str | None = None,
+        codex_v2_approval: bool = False,
     ) -> dict[str, Any]:
         """Send JSON-RPC request and wait for matching response within strict wall-clock deadline."""
         if not self.proc.stdin or not self.proc.stdout:
@@ -195,7 +273,11 @@ class StdioJSONRPCClient:
                     continue
 
                 if "method" in parsed and "id" in parsed and parsed.get("id") != req_id:
-                    self._handle_server_request(parsed, auto_permission_decision)
+                    self._handle_server_request(
+                        parsed,
+                        auto_permission_decision,
+                        codex_v2_approval=codex_v2_approval,
+                    )
                     continue
 
                 if "method" in parsed and "id" not in parsed:
@@ -218,6 +300,7 @@ class StdioJSONRPCClient:
         *,
         auto_permission_decision: str | None = None,
         timeout_s: float | None = None,
+        codex_v2_approval: bool = False,
     ) -> dict[str, Any]:
         """Pump stdout until an async notification matching `target_method` arrives within strict deadline."""
         for n in self.notifications:
@@ -233,7 +316,11 @@ class StdioJSONRPCClient:
                 except json.JSONDecodeError:
                     continue
                 if "method" in parsed and "id" in parsed:
-                    self._handle_server_request(parsed, auto_permission_decision)
+                    self._handle_server_request(
+                        parsed,
+                        auto_permission_decision,
+                        codex_v2_approval=codex_v2_approval,
+                    )
                     continue
                 if "method" in parsed and "id" not in parsed:
                     clean = sanitize_payload(parsed)
@@ -359,9 +446,10 @@ def probe_stdio_readiness_stages(
     *,
     protocol: str,
     cwd: str | None = None,
+    agent_id: str = "",
 ) -> dict[str, Any]:
     """Honestly separate the 4 live readiness stages requested in Codex Review §3D:
-    1. path_detected      - resolved on current process PATH or explicit absolute path
+    1. path_detected      - resolved on current process PATH, standard user install dir, or explicit absolute path
     2. desktop_launchable - `--version` executes cleanly (records stderr warnings separately)
     3. handshake_verified - actual JSON-RPC `initialize` (+ `initialized` for Codex) succeeds
     4. real_task_verified - remains False until a real isolated task turn completes
@@ -382,11 +470,7 @@ def probe_stdio_readiness_stages(
         stages["error"] = "未配置可执行程序路径"
         return stages
 
-    resolved = (
-        executable
-        if Path(executable).is_absolute() and Path(executable).exists()
-        else shutil.which(executable)
-    )
+    resolved = resolve_agent_executable(agent_id, executable)
     if not resolved:
         stages["error"] = f"当前进程环境中未找到 '{executable}'"
         return stages
@@ -399,7 +483,7 @@ def probe_stdio_readiness_stages(
             [resolved, "--version"],
             capture_output=True,
             text=True,
-            timeout=4.0,
+            timeout=5.0,
             shell=False,
             cwd=cwd or None,
         )
@@ -413,12 +497,15 @@ def probe_stdio_readiness_stages(
     # Attempt real JSON-RPC handshake only
     client = None
     try:
-        client = StdioJSONRPCClient([resolved, *args], cwd=cwd, timeout_s=6.0)
+        client = StdioJSONRPCClient([resolved, *args], cwd=cwd, timeout_s=8.0)
         if protocol == "codex_app_server":
             init = client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
             client.notify("initialized", {})
         else:
-            init = client.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "MIRA", "version": "0.2.0"}})
+            init = client.request(
+                "initialize",
+                {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "MIRA", "version": "0.2.0"}},
+            )
         stages["handshake_verified"] = True
         stages["handshake_info"] = init
     except Exception as exc:
