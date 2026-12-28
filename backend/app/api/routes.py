@@ -123,6 +123,8 @@ class DispatchRequest(BaseModel):
     scenario: str = "auto"
     input_files: list[str] | None = None
     input_pointer: str | None = None
+    expected_sha256: str | None = None
+    confirm_dispatch_id: str | None = None
     request_id: str | None = None
 
 
@@ -198,6 +200,7 @@ class RecordCreateRequest(BaseModel):
     revision_id: str | None = None
     task_id: str | None = None
     source_session_id: str | None = None
+    source_dispatch_id: str | None = None
     owner: str = "human"
     upstream_record_ids: list[str] = Field(default_factory=list)
     supersedes_id: str | None = None
@@ -567,6 +570,11 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
             reply_status = "delivered" if receipt.ok else "error"
             reply_text = receipt.answer_text if receipt.ok else f"实时执行失败：{receipt.error or receipt.status}"
             with a["db"].transaction() as conn:
+                if receipt.ok and receipt.provider_session_ref:
+                    conn.execute(
+                        "UPDATE sessions SET vendor_session_id = ?, updated_at = ? WHERE id = ?",
+                        (receipt.provider_session_ref, now, session_id),
+                    )
                 conn.execute(
                     """
                     INSERT INTO chat_messages (
@@ -680,14 +688,19 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
 
     @router.post("/runs/{run_id}/cancel")
     def cancel_single_run(run_id: str):
-        """Cancel strictly this single run_id without affecting other projects or sibling sessions (T14)."""
+        """Cancel strictly this single run_id AND terminate any live stdio process (T14 & Codex L01–L02)."""
+        from ..services.live_executor import cancel_active_run_process
+
         a = active()
         now = utc_now_iso()
         with a["db"].transaction() as conn:
             row = conn.execute("SELECT * FROM agent_runs WHERE id = ?", (run_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail=f"运行不存在: {run_id}")
-            conn.execute("UPDATE agent_runs SET status = 'cancelled', cancelled_at = ? WHERE id = ?", (now, run_id))
+            conn.execute(
+                "UPDATE agent_runs SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, ?), ended_at = COALESCE(ended_at, ?) WHERE id = ?",
+                (now, now, run_id),
+            )
             append_event(
                 conn,
                 row["task_id"],
@@ -696,7 +709,15 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
                 run_id=run_id,
                 role="human",
             )
-        return {"ok": True, "run_id": run_id, "status": "cancelled"}
+        # Terminate live subprocess immediately so late output cannot complete or trigger reviewer!
+        process_terminated = cancel_active_run_process(run_id)
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "status": "cancelled",
+            "cancel_requested": True,
+            "process_terminated": process_terminated,
+        }
 
     # ------------------------------------------------------------------
     # Main-Window Dispatch APIs (Section 2.6 & T29–T33)
@@ -720,6 +741,8 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
                 scenario=body.scenario,
                 input_files=body.input_files,
                 input_pointer=body.input_pointer,
+                expected_sha256=body.expected_sha256,
+                confirm_dispatch_id=body.confirm_dispatch_id,
                 idempotency_key=body.request_id,
             )
         except ActionError as exc:

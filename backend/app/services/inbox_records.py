@@ -1033,21 +1033,89 @@ class InboxAndRecordsService:
         revision_id: str | None = None,
         task_id: str | None = None,
         source_session_id: str | None = None,
+        source_dispatch_id: str | None = None,
         owner: str = "human",
         upstream_record_ids: list[str] | None = None,
         supersedes_id: str | None = None,
     ) -> dict[str, Any]:
         if status not in VALID_RECORD_STATUSES:
             raise ActionError(400, f"非法记录状态: {status}")
-        if status == "verified" and (not evidence_version or not evidence_sha256):
-            raise ActionError(422, "缺少可核验证据版本与文件 SHA-256 摘要，禁止直接标记为“已核实”；请保存为“待验证”。")
+
+        ev_ver = evidence_version.strip()
+        ev_sha = evidence_sha256.strip()
+        if status == "verified":
+            if not ev_ver or not ev_sha:
+                raise ActionError(422, "缺少可核验证据版本与文件 SHA-256 摘要，禁止直接标记为“已核实”；请保存为“待验证”。")
+            lower_sha = ev_sha.lower()
+            if (
+                lower_sha.startswith("sha_manual_")
+                or lower_sha.startswith("sha_disp_")
+                or lower_sha.startswith("placeholder")
+                or set(lower_sha) == {"0"}
+            ):
+                raise ActionError(
+                    422,
+                    "检测到占位符或全零摘要，禁止标记为“已核实”；请保存为“待验证”并在具备真实核验依据后再升级。",
+                    code="invalid_verified_evidence_digest",
+                )
 
         rec_id = f"rec_{uuid.uuid4().hex[:10]}"
         now = utc_now_iso()
         with self.db.transaction() as conn:
-            proj = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+            proj = conn.execute("SELECT id, is_demo FROM projects WHERE id = ?", (project_id,)).fetchone()
             if not proj:
                 raise ActionError(404, f"项目不存在: {project_id}")
+
+            # Server-side separation of protocol test-stub / unverified dispatches vs verified scientific records (Codex 5cb888e §1.2)!
+            if status == "verified" and not bool(proj["is_demo"]):
+                linked_disp = None
+                if source_dispatch_id:
+                    linked_disp = conn.execute(
+                        "SELECT * FROM dispatches WHERE id = ? AND project_id = ?",
+                        (source_dispatch_id, project_id),
+                    ).fetchone()
+                    if not linked_disp:
+                        raise ActionError(422, f"关联派发记录不存在：{source_dispatch_id}，无法标记为“已核实”。")
+                elif task_id and ev_ver.startswith("dispatch_v"):
+                    try:
+                        pv = int(ev_ver.replace("dispatch_v", "", 1))
+                        linked_disp = conn.execute(
+                            "SELECT * FROM dispatches WHERE task_id = ? AND plan_version = ? ORDER BY created_at DESC LIMIT 1",
+                            (task_id, pv),
+                        ).fetchone()
+                    except ValueError:
+                        linked_disp = None
+                elif task_id:
+                    # Also check if the task's latest matching dispatch for this digest was a test-stub or unverified!
+                    linked_disp = conn.execute(
+                        "SELECT * FROM dispatches WHERE task_id = ? ORDER BY plan_version DESC LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+
+                if linked_disp is not None:
+                    fs = json.loads(linked_disp["final_summary_json"] or "{}")
+                    prov = linked_disp["provenance_status"] if "provenance_status" in linked_disp.keys() else ""
+                    rev_st = linked_disp["review_status"] if "review_status" in linked_disp.keys() else ""
+                    is_stub_run = bool(fs.get("is_test_stub")) or prov == "live_stub_verified"
+                    if is_stub_run:
+                        raise ActionError(
+                            422,
+                            "受控协议测试桩的运行结果不能直接记为正式科研事实“已核实”，请保存为“待验证”。",
+                            code="stub_result_cannot_be_verified",
+                        )
+                    if linked_disp["status"] != "completed" or rev_st != "independent_review_passed":
+                        raise ActionError(
+                            422,
+                            f"关联派发尚未完成真实独立复核（status={linked_disp['status']}, review={rev_st}），禁止直接标记为“已核实”。",
+                            code="unverified_dispatch_cannot_be_verified",
+                        )
+                    disp_sha = str(fs.get("evidence_sha256") or "")
+                    if disp_sha and ev_sha != disp_sha:
+                        raise ActionError(
+                            422,
+                            "提交的证据摘要与关联派发核验的证据版本不一致，禁止标记为“已核实”。",
+                            code="evidence_digest_mismatch",
+                        )
 
             conn.execute(
                 """
@@ -1069,8 +1137,8 @@ class InboxAndRecordsService:
                     json.dumps(limitations or [], ensure_ascii=False),
                     decision_reason.strip(),
                     status,
-                    evidence_version.strip(),
-                    evidence_sha256.strip(),
+                    ev_ver,
+                    ev_sha,
                     artifact_id,
                     revision_id,
                     owner,

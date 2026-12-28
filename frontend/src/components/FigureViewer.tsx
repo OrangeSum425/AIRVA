@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/desktopBridge';
 import type {
+  AnchorData,
   AnchorSnapshot,
   ArtifactData,
   DataRow,
@@ -40,6 +41,45 @@ interface DraftBox {
   startY: number;
   curX: number;
   curY: number;
+}
+
+function pickTagPlacement(
+  anc: AnchorData,
+  allAnchors: AnchorData[]
+): 'bottom-left' | 'top-right' | 'bottom-right' | 'top-left' {
+  // Estimate label box center offsets (in normalized [0,1] figure coordinates) and pick the candidate
+  // farthest from neighboring anchor pins while staying well inside the plot frame!
+  const ax = anc.geometry.x ?? 0.5;
+  const ay = anc.geometry.y ?? 0.5;
+  const others = allAnchors.filter((o) => o.id !== anc.id);
+  const candidates: Array<{ name: 'bottom-left' | 'top-right' | 'bottom-right' | 'top-left'; dx: number; dy: number }> = [
+    { name: 'bottom-left', dx: -0.14, dy: 0.11 },
+    { name: 'top-right', dx: 0.14, dy: -0.11 },
+    { name: 'bottom-right', dx: 0.14, dy: 0.11 },
+    { name: 'top-left', dx: -0.14, dy: -0.11 },
+  ];
+  let best = candidates[0].name;
+  let bestScore = -1e9;
+  for (const c of candidates) {
+    const cx = ax + c.dx;
+    const cy = ay + c.dy;
+    const outPenalty =
+      (cx < 0.18 || cx > 0.84 ? -1.0 : 0) + (cy < 0.12 || cy > 0.88 ? -1.0 : 0);
+    let minDist = 1.0;
+    for (const o of others) {
+      const ox = o.geometry.x ?? 0.5;
+      const oy = o.geometry.y ?? 0.5;
+      // Approximate rectangular clearance between label pill (~0.24 wide, ~0.07 tall) and neighbor marker
+      const dist = Math.hypot((cx - ox) * 0.75, (cy - oy) * 1.4);
+      if (dist < minDist) minDist = dist;
+    }
+    const score = minDist + outPenalty;
+    if (score > bestScore) {
+      bestScore = score;
+      best = c.name;
+    }
+  }
+  return best;
 }
 
 export function FigureViewer({
@@ -241,6 +281,7 @@ export function FigureViewer({
             mode === 'inspect' &&
             pointAnchors.map((anc) => {
               const isSelected = selectedObjectId === anc.object_id;
+              const tagPos = isSelected ? pickTagPlacement(anc, pointAnchors) : 'bottom-left';
               return (
                 <button
                   key={anc.id}
@@ -259,7 +300,7 @@ export function FigureViewer({
                 >
                   <span className="anchor-pin-dot" />
                   {isSelected && (
-                    <span className="anchor-pin-tag">
+                    <span className={`anchor-pin-tag pos-${tagPos}`}>
                       {anc.label}
                       {selectedRow
                         ? ` · ${selectedRow.value}${

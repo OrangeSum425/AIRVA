@@ -336,6 +336,8 @@ export const api = {
       scenario?: string;
       input_files?: string[];
       input_pointer?: string | null;
+      expected_sha256?: string | null;
+      confirm_dispatch_id?: string | null;
       request_id?: string;
     }
   ) {
@@ -440,6 +442,7 @@ export const api = {
       artifact_id?: string;
       revision_id?: string;
       task_id?: string;
+      source_dispatch_id?: string;
       upstream_record_ids?: string[];
     }
   ) {
@@ -569,6 +572,13 @@ export const api = {
   probeAgent(agentId: string) {
     return request<{ ok: boolean; agent: AgentProfile }>(
       `/api/agents/${encodeURIComponent(agentId)}/probe`,
+      { method: 'POST' }
+    );
+  },
+
+  verifyAgentIsolation(agentId: string) {
+    return request<{ ok: boolean; verification: Record<string, unknown>; agent: AgentProfile }>(
+      `/api/agents/${encodeURIComponent(agentId)}/verify-isolation`,
       { method: 'POST' }
     );
   },

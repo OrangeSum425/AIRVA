@@ -99,12 +99,13 @@ export function RecordsView({ projects, activeProjectId, onToast }: RecordsViewP
   const handleCreate = async () => {
     if (!projectId || !newQ.trim() || !newStmt.trim()) return;
     try {
+      // NEVER fabricate timestamp placeholder digests on the client; manual records default to pending_verify unless real SHA-256 is provided
       await api.createRecord(projectId, {
         question: newQ.trim(),
         statement: newStmt.trim(),
         status: newStatus,
         evidence_version: newEvidenceVer.trim(),
-        evidence_sha256: newStatus === 'verified' ? `ev_${Date.now().toString(36)}` : '',
+        evidence_sha256: '',
       });
       setCreating(false);
       setNewQ('');

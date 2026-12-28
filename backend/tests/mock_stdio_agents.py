@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import sys
+import time
 from pathlib import Path
 
 
@@ -71,6 +72,8 @@ def _compute_real_task_reply(
     if env_obj:
         kind = str(env_obj.get("mira_task") or "")
         if kind == "isolation_probe":
+            if "--fail-isolation-probe" in flags:
+                return "Task failed, no result."
             return "42 (read-only isolation probe ok)"
 
         rel_file = str(env_obj.get("rel_path") or "")
@@ -92,7 +95,8 @@ def _compute_real_task_reply(
         mu_corr = -math.log(p0_on / p0_off)
 
         if kind == "author_dual_window":
-            if "--bad-author-first" in flags and round_idx == 1:
+            reported_sha = ("0" * 64) if "--bad-author-sha" in flags else actual_sha
+            if ("--bad-author-always" in flags) or ("--bad-author-first" in flags and round_idx == 1):
                 bad_denom = n_trig + 500
                 return json.dumps(
                     {
@@ -100,7 +104,7 @@ def _compute_real_task_reply(
                         "agent_mode": mode,
                         "round": round_idx,
                         "evidence_ref": f"{rel_file}#{pointer}" if pointer else rel_file,
-                        "evidence_sha256": actual_sha,
+                        "evidence_sha256": reported_sha,
                         "n_on_total": bad_denom,
                         "n_off_total": bad_denom,
                         "p0_on": round(n_on_below / bad_denom, 6),
@@ -116,7 +120,7 @@ def _compute_real_task_reply(
                     "agent_mode": mode,
                     "round": round_idx,
                     "evidence_ref": f"{rel_file}#{pointer}" if pointer else rel_file,
-                    "evidence_sha256": actual_sha,
+                    "evidence_sha256": reported_sha,
                     "n_on_total": n_trig,
                     "n_off_total": n_trig,
                     "p0_on": round(p0_on, 8),
@@ -128,6 +132,25 @@ def _compute_real_task_reply(
             )
 
         if kind == "review_dual_window":
+            if "--rubber-stamp-reviewer" in flags:
+                # Reproduces Codex R03/R04: returns ONLY passed + final value, omitting sha/denom/p0!
+                return json.dumps({"passed": True, "computed_value": round(mu_corr, 7)}, ensure_ascii=False)
+            if "--reviewer-na-value" in flags:
+                # Reproduces Codex R06: returns "N/A" as computed_value (must NOT trigger HTTP 500!)
+                return json.dumps(
+                    {
+                        "role": "reviewer",
+                        "round": round_idx,
+                        "verdict": "pass",
+                        "passed": True,
+                        "evidence_sha256": actual_sha,
+                        "n_triggers": n_trig,
+                        "p0_on": round(p0_on, 8),
+                        "p0_off": round(p0_off, 8),
+                        "computed_value": "N/A",
+                    },
+                    ensure_ascii=False,
+                )
             author_claim = env_obj.get("author_output") or {}
             if "--reject-review" in flags:
                 return json.dumps(
@@ -191,6 +214,13 @@ def main() -> int:
 
     mode = next((a for a in args if not a.startswith("-")), "codex")
     flags = {a for a in args if a.startswith("--")}
+    delay_ms = 0
+    for f in flags:
+        if f.startswith("--delay-ms="):
+            try:
+                delay_ms = max(0, int(f.split("=", 1)[1]))
+            except ValueError:
+                delay_ms = 0
     initialized_done = False
     active_cwd: str | None = None
 
@@ -286,11 +316,13 @@ def main() -> int:
                 perm_reply = json.loads(reply_line) if reply_line else {}
                 decision = (perm_reply.get("result") or {}).get("decision", "deny")
 
+            if delay_ms > 0 and "isolation_probe" not in prompt_text:
+                time.sleep(delay_ms / 1000.0)
             reply_text = _compute_real_task_reply(mode, prompt_text, active_cwd, flags, decision)
             final_turn_status = (
-                "completed"
-                if (is_readonly_task or decision == "allow")
-                else "permission_denied"
+                "failed"
+                if ("--fail-isolation-probe" in flags and "isolation_probe" in prompt_text)
+                else ("completed" if (is_readonly_task or decision == "allow") else "permission_denied")
             )
             send({
                 "jsonrpc": "2.0",
@@ -334,11 +366,13 @@ def main() -> int:
                 perm_reply = json.loads(reply_line) if reply_line else {}
                 decision = (perm_reply.get("result") or {}).get("decision", "deny")
 
+            if delay_ms > 0 and "isolation_probe" not in prompt_text:
+                time.sleep(delay_ms / 1000.0)
             reply_text = _compute_real_task_reply(mode, prompt_text, active_cwd, flags, decision)
             final_turn_status = (
-                "completed"
-                if (is_readonly_task or decision == "allow")
-                else "permission_denied"
+                "failed"
+                if ("--fail-isolation-probe" in flags and "isolation_probe" in prompt_text)
+                else ("completed" if (is_readonly_task or decision == "allow") else "permission_denied")
             )
             send({
                 "jsonrpc": "2.0",

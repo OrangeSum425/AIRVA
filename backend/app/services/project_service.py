@@ -787,11 +787,42 @@ class ProjectService:
                 )
         cap = sess["resume_capability"]
         if cap == "live_resume":
+            # In REAL mode, do NOT falsely claim native context was resumed when runtime is not verified_ready!
+            with self.db.readonly() as conn:
+                proj_row = conn.execute("SELECT is_demo FROM projects WHERE id = ?", (sess["project_id"],)).fetchone()
+                prof_row = (
+                    conn.execute(
+                        "SELECT probe_status, verified_isolation, is_simulated FROM agent_profiles WHERE id = ?",
+                        (sess["agent_profile_id"],),
+                    ).fetchone()
+                    if sess.get("agent_profile_id")
+                    else None
+                )
+            is_demo_proj = bool(proj_row and proj_row["is_demo"])
+            runtime_ready = bool(
+                prof_row
+                and prof_row["probe_status"] == "verified_ready"
+                and bool(prof_row["verified_isolation"])
+                and not bool(prof_row["is_simulated"])
+            )
+            has_vendor_handle = bool(sess.get("vendor_session_id"))
+            if not is_demo_proj and (not runtime_ready or not has_vendor_handle):
+                return {
+                    "ok": True,
+                    "mode": "live_resume",
+                    "resumed_native_context": False,
+                    "message": "当前 Agent 尚未实连或该会话无原生远端线程句柄，仅加载本地历史记录（未恢复原生上下文）。",
+                    "session": sess,
+                }
             return {
                 "ok": True,
                 "mode": "live_resume",
                 "resumed_native_context": True,
-                "message": "支持恢复原运行线程（M0 离线环境下恢复本地状态，M1 实连后复连原会话句柄）。",
+                "message": (
+                    "已按本地演示状态恢复上下文（演示模式）。"
+                    if is_demo_proj
+                    else f"已按原生远端会话句柄（{sess.get('vendor_session_id')}）恢复上下文。"
+                ),
                 "session": sess,
             }
         if cap == "history_only":

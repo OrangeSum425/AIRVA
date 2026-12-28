@@ -1668,6 +1668,32 @@ button {
   box-shadow: var(--shadow-sm);
 }
 
+.anchor-pin-tag.pos-bottom-left {
+  top: 26px;
+  left: auto;
+  right: 8px;
+  transform: none;
+}
+
+.anchor-pin-tag.pos-bottom-right {
+  top: 26px;
+  left: 8px;
+  transform: none;
+}
+
+.anchor-pin-tag.pos-top-right {
+  top: -28px;
+  left: 8px;
+  transform: none;
+}
+
+.anchor-pin-tag.pos-top-left {
+  top: -28px;
+  left: auto;
+  right: 8px;
+  transform: none;
+}
+
 .region-box {
   position: absolute;
   border: 2px dashed #b45309;

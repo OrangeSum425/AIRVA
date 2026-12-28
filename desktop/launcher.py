@@ -549,6 +549,7 @@ def start_system_tray(
     png_path: Path,
     on_show: Any,
     on_open_latest_target: Any,
+    on_open_notification_by_id: Any,
     on_quit: Any,
     tray_holder: dict[str, Any],
 ) -> None:
@@ -560,9 +561,26 @@ def start_system_tray(
         img_src = png_path if png_path.exists() else ico_path
         image = Image.open(img_src) if img_src.exists() else Image.new("RGBA", (32, 32), (241, 188, 89, 255))
 
+        def _recent_notification_items():
+            targets = list(tray_holder.get("notification_targets") or [])[-5:]
+            if not targets:
+                return [pystray.MenuItem("暂无待处理通知", lambda _i, _m: None, enabled=False)]
+            items = []
+            for idx, tgt in enumerate(reversed(targets), start=1):
+                nid = str(tgt.get("notification_id") or "")
+                label = f"{idx}. {tgt.get('title') or '待处理事项'}"
+                items.append(
+                    pystray.MenuItem(
+                        label,
+                        lambda _icon, _item, target_nid=nid: on_open_notification_by_id(target_nid),
+                    )
+                )
+            return items
+
         menu = pystray.Menu(
             pystray.MenuItem("显示 MIRA", lambda _icon, _item: on_show(), default=True),
             pystray.MenuItem("查看最新待处理", lambda _icon, _item: on_open_latest_target()),
+            pystray.MenuItem("待处理通知队列", pystray.Menu(lambda: _recent_notification_items())),
             pystray.MenuItem("退出 MIRA", lambda _icon, _item: on_quit()),
         )
         icon = pystray.Icon("MIRA", image, "MIRA · 多 Agent 科研协作工作台", menu)
@@ -752,12 +770,24 @@ def run_desktop_smoke(
         res_dark = js("""(() => {
             const frame = document.querySelector('.figure-content-frame');
             const img = document.querySelector('.figure-img');
+            const tag = document.querySelector('.anchor-pin-tag');
+            let tagOverlapsOtherPin = false;
+            if (tag) {
+                const tr = tag.getBoundingClientRect();
+                for (const pin of Array.from(document.querySelectorAll('.anchor-pin:not(.selected)'))) {
+                    const pr = pin.getBoundingClientRect();
+                    const overlaps = !(tr.right < pr.left || tr.left > pr.right || tr.bottom < pr.top || tr.top > pr.bottom);
+                    if (overlaps) tagOverlapsOtherPin = true;
+                }
+            }
             return {
                 hasResults: Boolean(document.querySelector('[data-testid="results-workspace"]')),
                 frameBg: frame ? getComputedStyle(frame).backgroundColor : '',
                 imgLoaded: Boolean(img && img.complete && img.naturalWidth > 0),
                 hasKatex: document.querySelectorAll('.katex').length > 0,
                 p1Selected: document.querySelector('[data-testid="data-row-pmt_1"]')?.classList.contains('selected-row') || false,
+                tagPresent: Boolean(tag),
+                tagOverlapsOtherPin,
             };
         })()""")
         record(
@@ -769,6 +799,8 @@ def run_desktop_smoke(
                 and res_dark["imgLoaded"]
                 and res_dark["hasKatex"]
                 and res_dark["p1Selected"]
+                and res_dark["tagPresent"]
+                and not res_dark["tagOverlapsOtherPin"]
             ),
             res_dark,
         )
@@ -1054,8 +1086,14 @@ def main() -> int:
         restore_window()
         js_api.navigate_to_target()
 
+    def open_notification_by_id(nid: str) -> None:
+        restore_window()
+        js_api.navigate_to_notification(nid)
+
     if not args.smoke_test:
-        start_system_tray(ico_path, png_path, restore_window, open_latest_target, explicit_quit, tray_holder)
+        start_system_tray(
+            ico_path, png_path, restore_window, open_latest_target, open_notification_by_id, explicit_quit, tray_holder
+        )
 
     smoke_holder: dict[str, Any] = {}
     try:

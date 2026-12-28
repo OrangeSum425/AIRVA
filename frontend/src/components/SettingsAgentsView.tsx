@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Bell,
+  CheckCircle2,
   Cpu,
   FolderInput,
   Monitor,
@@ -137,6 +138,23 @@ export function SettingsAgentsView({
       onToast(`${ag.display_name} 探测完成：${res.agent.probe_message}`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '探测失败');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleVerifyIsolation = async (ag: AgentProfile) => {
+    setBusyId(`iso_${ag.id}`);
+    try {
+      const res = await api.verifyAgentIsolation(ag.id);
+      await onRefreshAgents();
+      onToast(
+        res.ok
+          ? `${ag.display_name} 协议握手与临时哨兵只读抽检通过`
+          : `${ag.display_name} 隔离抽检未通过：${String(res.verification?.error || res.agent?.probe_message || '')}`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '隔离抽检失败');
     } finally {
       setBusyId(null);
     }
@@ -348,6 +366,18 @@ export function SettingsAgentsView({
                     <Radar size={12} />
                     受控本地探测
                   </button>
+                  {!ag.is_simulated && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      data-testid={`verify-isolation-${ag.id}`}
+                      disabled={busyId !== null}
+                      onClick={() => void handleVerifyIsolation(ag)}
+                    >
+                      <CheckCircle2 size={12} />
+                      隔离抽检
+                    </button>
+                  )}
                   {!ag.is_simulated && (
                     <button
                       type="button"

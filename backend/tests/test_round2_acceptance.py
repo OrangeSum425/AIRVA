@@ -246,12 +246,31 @@ def test_t18_t19_direct_session_and_three_resume_modes(real_env):
     s_hist = client.post(f"/api/tasks/{t['task']['id']}/sessions", headers=headers, json={"agent_profile_id": "deepseek", "resume_capability": "history_only"}).json()["session"]
     s_hand = client.post(f"/api/tasks/{t['task']['id']}/sessions", headers=headers, json={"agent_profile_id": "antigravity", "resume_capability": "manual_handoff"}).json()["session"]
 
-    r1 = client.post(f"/api/sessions/{s_live['id']}/resume", headers=headers).json()
+    # Before live agent verification & real vendor_session_id, live_resume MUST honestly report resumed_native_context=False!
+    r1_unconn = client.post(f"/api/sessions/{s_live['id']}/resume", headers=headers).json()
     r2 = client.post(f"/api/sessions/{s_hist['id']}/resume", headers=headers).json()
     r3 = client.post(f"/api/sessions/{s_hand['id']}/resume", headers=headers).json()
-    assert r1["mode"] == "live_resume" and r1["resumed_native_context"] is True
+    assert r1_unconn["mode"] == "live_resume" and r1_unconn["resumed_native_context"] is False
     assert r2["mode"] == "history_only" and r2["resumed_native_context"] is False
     assert r3["mode"] == "manual_handoff" and "交接摘要" in r3["handoff_preview"]
+
+    # After verifying live Codex stdio process & executing a real turn (recording vendor_session_id), live_resume succeeds!
+    stub_script = str(Path(__file__).resolve().parent / "mock_stdio_agents.py")
+    assert client.put(
+        "/api/agents/codex/config",
+        headers=headers,
+        json={"executable": sys.executable, "args": [stub_script, "codex"]},
+    ).status_code == 200
+    assert client.post("/api/agents/codex/verify-isolation", headers=headers).json()["ok"] is True
+    turn_resp = client.post(
+        f"/api/sessions/{s_live['id']}/turns",
+        headers=headers,
+        json={"content": "What is 23 plus 19?"},
+    )
+    assert turn_resp.status_code == 200 and turn_resp.json()["answer"] == "42"
+    r1_conn = client.post(f"/api/sessions/{s_live['id']}/resume", headers=headers).json()
+    assert r1_conn["mode"] == "live_resume" and r1_conn["resumed_native_context"] is True
+    assert r1_conn["session"]["vendor_session_id"] == "thr_stub_001"
 
 
 def test_t23_legacy_migration_backup_isolation_and_idempotency(tmp_path: Path):

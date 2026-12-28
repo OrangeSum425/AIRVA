@@ -185,7 +185,12 @@ export function MainDispatchView({
   const handleSubmitGoal = async (
     overrideGoal?: string,
     scenarioOverride = 'auto',
-    explicitTarget?: { input_files: string[]; input_pointer?: string | null }
+    explicitTarget?: {
+      input_files: string[];
+      input_pointer?: string | null;
+      expected_sha256?: string | null;
+      confirm_dispatch_id?: string | null;
+    }
   ) => {
     const text = (overrideGoal ?? goalInput).trim();
     if (!text) return;
@@ -193,11 +198,14 @@ export function MainDispatchView({
     try {
       let chosenFiles = explicitTarget?.input_files;
       let chosenPtr = explicitTarget?.input_pointer;
+      let chosenSha = explicitTarget?.expected_sha256;
+      const confirmDispId = explicitTarget?.confirm_dispatch_id;
       if (!chosenFiles && selectedEvidenceRef) {
         const found = projectInputs.find((x) => x.evidence_ref === selectedEvidenceRef);
         if (found) {
           chosenFiles = [found.rel_path];
           chosenPtr = found.pointer || null;
+          chosenSha = found.sha256;
         }
       }
       const res = await api.submitDispatch(task.id, {
@@ -207,6 +215,8 @@ export function MainDispatchView({
         scenario: scenarioOverride,
         input_files: chosenFiles,
         input_pointer: chosenPtr,
+        expected_sha256: chosenSha,
+        confirm_dispatch_id: confirmDispId,
       });
       if (!overrideGoal) setGoalInput('');
       await loadDispatches();
@@ -275,24 +285,21 @@ export function MainDispatchView({
   const handleSaveToRecord = async (d: DispatchRecord) => {
     try {
       const fs = d.final_summary || {};
-      const canMarkVerified =
-        d.status === 'completed' &&
-        (d.dissent?.length || 0) === 0 &&
-        d.review_status === 'independent_review_passed' &&
-        Boolean(fs.evidence_sha256 || d.provenance_status === 'synthetic_demo');
+      // Ordinary save ALWAYS defaults to `pending_verify` (server also rejects test-stub/unverified promotions to `verified`!)
       await api.createRecord(project.id, {
         question: d.goal_text,
         statement: fs.conclusion || fs.answer || fs.headline || d.progress_summary,
         record_type: 'conclusion',
-        status: canMarkVerified ? 'verified' : 'pending_verify',
+        status: 'pending_verify',
         limitations: [...(fs.limitations || []), ...(d.unverified || [])],
-        decision_reason: `来自主对话汇总（分工步骤 ${(d.steps || []).length} 步）`,
-        evidence_version: canMarkVerified ? `dispatch_v${d.plan_version}` : '',
-        evidence_sha256: canMarkVerified ? fs.evidence_sha256 || `sha_${d.id}` : '',
+        decision_reason: `来自主对话保存（分工步骤 ${(d.steps || []).length} 步，状态：${d.provenance_label || d.status}）`,
+        evidence_version: fs.evidence_ref ? `dispatch_v${d.plan_version}:${fs.evidence_ref}` : `dispatch_v${d.plan_version}`,
+        evidence_sha256: fs.evidence_sha256 || '',
         task_id: task.id,
+        source_dispatch_id: d.id,
       });
       await onRefreshAll();
-      onToast(canMarkVerified ? '已保存为“已核实”科研记录' : '已保存为“待验证”科研记录');
+      onToast('已保存为“待验证”科研记录（需正式核验与人工确认后升级）');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存科研记录失败');
     }
@@ -623,6 +630,8 @@ export function MainDispatchView({
                                     void handleSubmitGoal(d.goal_text, 'auto', {
                                       input_files: [cand.rel_path],
                                       input_pointer: cand.pointer || null,
+                                      expected_sha256: cand.sha256,
+                                      confirm_dispatch_id: d.id,
                                     })
                                   }
                                 >

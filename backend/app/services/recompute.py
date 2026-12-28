@@ -14,6 +14,40 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+def parse_finite_float(raw: Any, field_name: str) -> tuple[float | None, str | None]:
+    """Safely parse a finite float without ever accepting bool, NaN, Inf, or non-numeric strings."""
+    if raw is None:
+        return None, f"{field_name} 缺失"
+    if isinstance(raw, bool):
+        return None, f"{field_name} 必须为有限数值（收到布尔值 {raw}）"
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None, f"{field_name} 必须为有限数值（收到非法值 {raw!r}）"
+    if not math.isfinite(val):
+        return None, f"{field_name} 必须为有限数值（收到非有限值 {raw!r}）"
+    return val, None
+
+
+def _validate_trigger_id_list(ids: Any, label: str) -> tuple[list[tuple[str, Any]] | None, str | None]:
+    """Validate trigger IDs: reject bool (True != 1!), non-(int|str), and duplicates."""
+    if not isinstance(ids, list):
+        return None, f"{label} 必须为列表"
+    typed: list[tuple[str, Any]] = []
+    seen: set[tuple[str, Any]] = set()
+    for item in ids:
+        if isinstance(item, bool) or not isinstance(item, (int, str)):
+            return None, f"{label} 包含非法触发编号 {item!r}（仅允许整数或字符串，禁止布尔值）"
+        if isinstance(item, str) and not item.strip():
+            return None, f"{label} 包含空字符串触发编号"
+        key = (type(item).__name__, item)
+        if key in seen:
+            return None, f"{label} 存在重复触发编号 {item!r}（需保持同批独立触发唯一性，跨 run 请使用组合键）"
+        seen.add(key)
+        typed.append(key)
+    return typed, None
+
+
 def parse_strict_count_int(raw: Any, field_name: str) -> tuple[int | None, str | None]:
     """Validate that a count field is an exact integer.
 
@@ -177,19 +211,25 @@ def recompute_dual_window_occupancy(
             summary=msg,
         )
 
-    # 2. Verify paired trigger sets if provided
+    # 2. Verify paired trigger sets strictly (type+value equality, reject bools & duplicates — V01/V02)
     trig_on = ev.get("trigger_ids_on")
     trig_off = ev.get("trigger_ids_off")
+    pairing_failed = False
     if trig_on is not None or trig_off is not None:
-        if not isinstance(trig_on, list) or not isinstance(trig_off, list):
-            err_msg = "两窗触发编号清单格式错误"
+        typed_on, err_ton = _validate_trigger_id_list(trig_on, "观测窗触发编号清单")
+        typed_off, err_toff = _validate_trigger_id_list(trig_off, "参考窗触发编号清单")
+        if err_ton or err_toff:
+            pairing_failed = True
+            err_msg = "；".join(e for e in (err_ton, err_toff) if e)
             failures.append(err_msg)
             steps.append({"step": "trigger_pairing", "label": "核对双窗触发配对", "detail": err_msg, "ok": False})
-        elif len(trig_on) != n_triggers_i or len(trig_off) != n_triggers_i:
-            err_msg = f"触发清单长度（on={len(trig_on)}, off={len(trig_off)}）与 n_triggers={n_triggers_i} 不符"
+        elif len(typed_on or []) != n_triggers_i or len(typed_off or []) != n_triggers_i:
+            pairing_failed = True
+            err_msg = f"触发清单长度（on={len(typed_on or [])}, off={len(typed_off or [])}）与 n_triggers={n_triggers_i} 不符"
             failures.append(err_msg)
             steps.append({"step": "trigger_pairing", "label": "核对双窗触发配对", "detail": err_msg, "ok": False})
-        elif trig_on != trig_off:
+        elif typed_on != typed_off:
+            pairing_failed = True
             err_msg = "观测窗与参考窗未配对同一批触发编号清单"
             failures.append(err_msg)
             steps.append({"step": "trigger_pairing", "label": "核对双窗触发配对", "detail": err_msg, "ok": False})
@@ -198,7 +238,7 @@ def recompute_dual_window_occupancy(
                 {
                     "step": "trigger_pairing",
                     "label": "核对双窗触发配对",
-                    "detail": f"两窗共享同一批 {len(trig_on)} 个触发编号（1..{len(trig_on)}）",
+                    "detail": f"两窗共享同一批 {len(typed_on or [])} 个唯一触发编号",
                     "ok": True,
                 }
             )
@@ -307,12 +347,18 @@ def recompute_dual_window_occupancy(
     )
 
     p0_mismatch = False
-    if rep_p0_on is None or not math.isclose(float(rep_p0_on), p0_on_ev, abs_tol=1e-6):
+    rep_p0_on_f, err_p0_on = parse_finite_float(rep_p0_on, "报告观测窗概率 P₀^on")
+    rep_p0_off_f, err_p0_off = parse_finite_float(rep_p0_off, "报告参考窗概率 P₀^off")
+    if err_p0_on or rep_p0_on_f is None or not math.isclose(rep_p0_on_f, p0_on_ev, abs_tol=1e-6):
         p0_mismatch = True
-        failures.append(f"报告观测窗概率 P₀^on={rep_p0_on} 与证据独立复算 {p0_on_ev:.6f} 不符")
-    if rep_p0_off is None or not math.isclose(float(rep_p0_off), p0_off_ev, abs_tol=1e-6):
+        failures.append(
+            err_p0_on or f"报告观测窗概率 P₀^on={rep_p0_on} 与证据独立复算 {p0_on_ev:.6f} 不符"
+        )
+    if err_p0_off or rep_p0_off_f is None or not math.isclose(rep_p0_off_f, p0_off_ev, abs_tol=1e-6):
         p0_mismatch = True
-        failures.append(f"报告参考窗概率 P₀^off={rep_p0_off} 与证据独立复算 {p0_off_ev:.6f} 不符")
+        failures.append(
+            err_p0_off or f"报告参考窗概率 P₀^off={rep_p0_off} 与证据独立复算 {p0_off_ev:.6f} 不符"
+        )
 
     steps.append(
         {
@@ -324,33 +370,46 @@ def recompute_dual_window_occupancy(
     )
 
     # 5. Compare final expected value against independent recomputation within tolerance
-    diff = abs(mu_corr_ev - expected)
-    final_ok = diff <= atol
-    if not final_ok:
-        failures.append(
-            f"结论值 {expected:.6f} 与独立复算值 {mu_corr_ev:.6f} 偏差 {diff:.6e}，超过容差 {atol:.1e}"
-        )
+    exp_f, err_exp = parse_finite_float(expected, "报告结论值")
+    if err_exp or exp_f is None:
+        diff = None
+        final_ok = False
+        failures.append(err_exp or "报告结论值格式非法")
+    else:
+        diff = abs(mu_corr_ev - exp_f)
+        final_ok = diff <= atol
+        # Do NOT append raw mu_corr diagnostic numbers to failures when denominator/pairing already failed (C10)!
+        if not final_ok and not denom_mismatch and not pairing_failed:
+            failures.append(
+                f"结论值 {exp_f:.6f} 与独立复算值 {mu_corr_ev:.6f} 偏差 {diff:.6e}，超过容差 {atol:.1e}"
+            )
 
     steps.append(
         {
             "step": "verify_final_value",
             "label": "比对最终结论与容差",
-            "detail": f"|{mu_corr_ev:.6f} - {expected:.6f}| = {diff:.2e} <= {atol:.1e}"
-            if final_ok
-            else f"|{mu_corr_ev:.6f} - {expected:.6f}| = {diff:.2e} > {atol:.1e}",
+            "detail": (
+                f"|{mu_corr_ev:.6f} - {exp_f:.6f}| = {diff:.2e} <= {atol:.1e}"
+                if (final_ok and exp_f is not None and diff is not None)
+                else (
+                    f"|{mu_corr_ev:.6f} - {exp_f:.6f}| = {diff:.2e} > {atol:.1e}"
+                    if (exp_f is not None and diff is not None)
+                    else "结论值无效"
+                )
+            ),
             "ok": final_ok,
         }
     )
 
     # Also compute author's implied mu if reported p0 valid, for transparent reporting
-    reported_mu = expected
-    if rep_p0_on and rep_p0_off and float(rep_p0_on) > 0 and float(rep_p0_off) > 0:
-        reported_mu = -math.log(float(rep_p0_on) / float(rep_p0_off))
+    reported_mu = exp_f
+    if rep_p0_on_f is not None and rep_p0_off_f is not None and rep_p0_on_f > 0 and rep_p0_off_f > 0:
+        reported_mu = -math.log(rep_p0_on_f / rep_p0_off_f)
 
     passed = len(failures) == 0
     summary = (
         f"独立复算通过：μ_corr = {mu_corr_ev:.6f}（偏差 {diff:.2e} ≤ {atol:.1e}，分母与两窗概率一致）"
-        if passed
+        if (passed and diff is not None)
         else "；".join(failures)
     )
 
@@ -361,10 +420,10 @@ def recompute_dual_window_occupancy(
         evidence_ref=evidence_ref,
         independent_steps=steps,
         computed_value=round(mu_corr_ev, 10),
-        reported_value=round(reported_mu, 10),
-        expected_value=expected,
+        reported_value=round(reported_mu, 10) if reported_mu is not None else None,
+        expected_value=exp_f,
         atol=atol,
-        diff_value=round(diff, 10),
+        diff_value=round(diff, 10) if diff is not None else None,
         failures=failures,
         summary=summary,
     )

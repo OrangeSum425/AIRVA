@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import subprocess
 import threading
@@ -67,6 +68,8 @@ class StdioJSONRPCClient:
         self.timeout_s = timeout_s
         self._id_counter = 0
         self._lock = threading.Lock()
+        self._cancelled = threading.Event()
+        self._line_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self.notifications: list[dict[str, Any]] = []
         self.permission_requests: list[dict[str, Any]] = []
 
@@ -87,6 +90,32 @@ class StdioJSONRPCClient:
             cwd=self.cwd or None,
             env=env,
         )
+        self._reader_thread = threading.Thread(
+            target=self._stdout_reader_loop,
+            name="mira-stdio-reader",
+            daemon=True,
+        )
+        self._reader_thread.start()
+
+    def _stdout_reader_loop(self) -> None:
+        try:
+            assert self.proc.stdout is not None
+            for line in self.proc.stdout:
+                self._line_queue.put(("line", line))
+        except Exception as exc:
+            self._line_queue.put(("err", str(exc)))
+        finally:
+            self._line_queue.put(("eof", ""))
+
+    def terminate(self) -> None:
+        """Immediately kill child process and unblock any waiting reader (true cancel)."""
+        self._cancelled.set()
+        if self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+        self._line_queue.put(("cancelled", ""))
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         """Send a JSON-RPC 2.0 notification (explicitly omitting `id`)."""
@@ -99,11 +128,22 @@ class StdioJSONRPCClient:
             self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
             self.proc.stdin.flush()
 
-    def _read_message(self) -> dict[str, Any]:
-        if not self.proc.stdout:
-            raise StdioRPCError("子进程 stdout 管道不可用")
-        line = self.proc.stdout.readline()
-        if not line:
+    def _read_message(self, deadline: float) -> dict[str, Any]:
+        if self._cancelled.is_set():
+            raise StdioRPCError("运行已被取消", code=-32800)
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            self.terminate()
+            raise StdioRPCError(f"等待运行时响应超时 ({self.timeout_s}s)", code=-32001)
+        try:
+            kind, payload = self._line_queue.get(timeout=remaining)
+        except queue.Empty:
+            self.terminate()
+            raise StdioRPCError(f"等待运行时响应超时 ({self.timeout_s}s)", code=-32001) from None
+
+        if kind == "cancelled" or self._cancelled.is_set():
+            raise StdioRPCError("运行已被取消", code=-32800)
+        if kind == "eof":
             rc = self.proc.poll()
             err_txt = ""
             if self.proc.stderr:
@@ -112,7 +152,9 @@ class StdioJSONRPCClient:
                 except Exception:
                     pass
             raise StdioRPCError(f"运行时进程意外退出 (exit={rc}): {err_txt}")
-        return json.loads(line.strip())
+        if kind == "err":
+            raise StdioRPCError(f"读取运行时输出异常: {payload}")
+        return json.loads(payload.strip())
 
     def _handle_server_request(self, parsed: dict[str, Any], auto_permission_decision: str | None) -> None:
         req_clean = sanitize_payload(parsed)
@@ -134,7 +176,7 @@ class StdioJSONRPCClient:
         *,
         auto_permission_decision: str | None = None,
     ) -> dict[str, Any]:
-        """Send JSON-RPC request and wait for matching response, capturing sanitized notifications."""
+        """Send JSON-RPC request and wait for matching response within strict wall-clock deadline."""
         if not self.proc.stdin or not self.proc.stdout:
             raise StdioRPCError("子进程 stdio 管道不可用")
 
@@ -146,9 +188,9 @@ class StdioJSONRPCClient:
             self.proc.stdin.flush()
 
             deadline = time.time() + self.timeout_s
-            while time.time() < deadline:
+            while True:
                 try:
-                    parsed = self._read_message()
+                    parsed = self._read_message(deadline)
                 except json.JSONDecodeError:
                     continue
 
@@ -170,8 +212,6 @@ class StdioJSONRPCClient:
                         )
                     return sanitize_payload(parsed.get("result") or {})
 
-            raise StdioRPCError(f"等待方法 '{method}' 响应超时 ({self.timeout_s}s)")
-
     def wait_for_notification(
         self,
         target_method: str,
@@ -179,17 +219,17 @@ class StdioJSONRPCClient:
         auto_permission_decision: str | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        """Pump stdout until an async notification matching `target_method` arrives (e.g., `turn/completed`)."""
-        # Check if already buffered during request()
+        """Pump stdout until an async notification matching `target_method` arrives within strict deadline."""
         for n in self.notifications:
             if n.get("method") == target_method:
                 return n
 
-        deadline = time.time() + (timeout_s if timeout_s is not None else self.timeout_s)
+        eff_timeout = timeout_s if timeout_s is not None else self.timeout_s
+        deadline = time.time() + eff_timeout
         with self._lock:
-            while time.time() < deadline:
+            while True:
                 try:
-                    parsed = self._read_message()
+                    parsed = self._read_message(deadline)
                 except json.JSONDecodeError:
                     continue
                 if "method" in parsed and "id" in parsed:
@@ -200,7 +240,6 @@ class StdioJSONRPCClient:
                     self.notifications.append(clean)
                     if clean.get("method") == target_method:
                         return clean
-        raise StdioRPCError(f"等待异步通知 '{target_method}' 超时")
 
     def close(self) -> None:
         if self.proc.poll() is None:
