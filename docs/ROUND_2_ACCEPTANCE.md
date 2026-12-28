@@ -1,7 +1,7 @@
 # AIRVA · Round 2（v0.2.0）验收报告与复审交付包
 
 > 项目全称：**AIRVA**（**A**gents **I**ndependently **R**eproduce & **V**erify **A**nalyses · 智能体独立复现与核验分析）  
-> 仓库：`https://github.com/OrangeSum425/airva`（分支 `main`）  
+> 仓库：`https://github.com/OrangeSum425/AIRVA`（分支 `main`）  
 > 演进基线：`c1ce2de`（M0 基线，保留于 [M0_ACCEPTANCE_REPORT.md](M0_ACCEPTANCE_REPORT.md)）→ `23b1b82` → `6ad844b` → `5cb888e` → `8ceacca` → `a2787a8` → AIRVA 更名与全量复验版  
 > 测试环境：`Microsoft Windows 11 家庭版 中文版 10.0.26300` · `96 DPI (100%)` · Edge WebView2 · Python `3.12.9` · Node `v26.14.0`
 
