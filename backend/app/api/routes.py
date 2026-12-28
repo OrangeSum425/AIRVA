@@ -285,7 +285,7 @@ def build_router(ctx: Any, app: FastAPI) -> APIRouter:
         projects = a["projects"].list_projects(include_archived=False)
         inbox = a["inbox_records"].list_inbox(status_filter="pending")
         return {
-            "app_name": "MIRA",
+            "app_name": "AIRVA",
             "app_version": APP_VERSION,
             "session_token": LOCAL_SESSION_TOKEN,
             "workspace_mode": ctx.current_mode,

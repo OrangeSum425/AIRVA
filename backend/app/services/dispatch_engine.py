@@ -1435,7 +1435,7 @@ class DispatchEngine:
         def _run_pipeline() -> dict[str, Any]:
             # --- Stage 1: Lead Agent inspects authorized project directory ---
             lead_prompt = (
-                f"你是 MIRA 科研协作工作台的主研究员（Lead Agent: {lead_name}）。\n"
+                f"你是 AIRVA 科研协作工作台的主研究员（Lead Agent: {lead_name}）。\n"
                 f"用户问题：{goal}\n\n"
                 f"当前授权项目目录（只读核查，不要修改任何项目文件）：{project['authorized_root']}\n"
                 f"目录文件索引（节选）：\n{manifest_preview}\n\n"
@@ -1679,7 +1679,7 @@ class DispatchEngine:
             excerpts_block = "\n\n".join(excerpt_parts) if excerpt_parts else "（目录中无可读文本/配置/数据文件摘录）"
 
             rev_prompt = (
-                f"你是 MIRA 科研协作工作台的独立审核员（Independent Reviewer: {reviewer_name}）。\n"
+                f"你是 AIRVA 科研协作工作台的独立审核员（Independent Reviewer: {reviewer_name}）。\n"
                 f"用户原始问题：{goal}\n\n"
                 f"授权目录原始文件只读摘录（服务端直接读取并附带 SHA-256，无需尝试启动浏览器或外部工具）：\n"
                 f"{excerpts_block}\n\n"
@@ -1905,7 +1905,7 @@ class DispatchEngine:
                 )
 
         if async_mode:
-            t = threading.Thread(target=_run_pipeline, name=f"mira-dispatch-{dispatch_id}", daemon=True)
+            t = threading.Thread(target=_run_pipeline, name=f"airva-dispatch-{dispatch_id}", daemon=True)
             t.start()
             initial_resp["async_started"] = True
             return initial_resp
@@ -2454,7 +2454,7 @@ class DispatchEngine:
             author_sess = f"sess_author_{dispatch_id}"
             author_prompt = json.dumps(
                 {
-                    "mira_task": "author_dual_window",
+                    "airva_task": "author_dual_window",
                     "rel_path": rel_ref,
                     "pointer": pointer,
                     "evidence_sha256": file_sha,
@@ -2588,7 +2588,7 @@ class DispatchEngine:
         def _run_author(round_num: int, feedback: str = "") -> LiveTurnReceipt:
             prompt = json.dumps(
                 {
-                    "mira_task": "author_dual_window",
+                    "airva_task": "author_dual_window",
                     "rel_path": rel_ref,
                     "pointer": pointer,
                     "evidence_sha256": file_sha,
@@ -2613,7 +2613,7 @@ class DispatchEngine:
         def _run_reviewer(round_num: int, author_rec: LiveTurnReceipt) -> LiveTurnReceipt:
             prompt = json.dumps(
                 {
-                    "mira_task": "review_dual_window",
+                    "airva_task": "review_dual_window",
                     "rel_path": rel_ref,
                     "pointer": pointer,
                     "evidence_sha256": file_sha,

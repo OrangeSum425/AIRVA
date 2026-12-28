@@ -1,8 +1,8 @@
-"""Build standalone Windows release artifacts for MIRA v0.2.0:
+"""Build standalone Windows release artifacts for AIRVA v0.2.0:
 
-1. release/MIRA/MIRA.exe           (PyInstaller onedir — double-click native desktop app)
-2. release/MIRA-Setup-0.2.0.exe    (Per-user Windows installer with Start Menu & Uninstall)
-3. release/RELEASE_MANIFEST.json   (SHA-256 checksums, sizes, build environment metadata)
+1. release/AIRVA/AIRVA.exe           (PyInstaller onedir — double-click native desktop app)
+2. release/AIRVA-Setup-0.2.0.exe     (Per-user Windows installer with Start Menu & Uninstall)
+3. release/RELEASE_MANIFEST.json     (SHA-256 checksums, sizes, build environment metadata)
 
 All artifacts are self-contained and require NO Python, Node, .venv, or source tree on target machines.
 """
@@ -52,12 +52,12 @@ def write_version_info(path: Path, description: str, internal_name: str, orig_fi
       StringTable(
         '040904B0',
         [
-          StringStruct('CompanyName', 'MIRA Open Source'),
+          StringStruct('CompanyName', 'AIRVA Open Source'),
           StringStruct('FileDescription', '{description}'),
           StringStruct('FileVersion', '{APP_VERSION}.0'),
           StringStruct('InternalName', '{internal_name}'),
           StringStruct('OriginalFilename', '{orig_filename}'),
-          StringStruct('ProductName', 'MIRA'),
+          StringStruct('ProductName', 'AIRVA'),
           StringStruct('ProductVersion', '{APP_VERSION}'),
         ]
       )
@@ -86,20 +86,20 @@ def main() -> int:
     if not (FRONTEND_DIST / "index.html").exists():
         raise RuntimeError("未找到 frontend/dist/index.html，请先运行 npm run build。")
 
-    ico_path = ASSETS_DIR / "MIRA.ico"
+    ico_path = ASSETS_DIR / "AIRVA.ico"
     RELEASE_DIR.mkdir(parents=True, exist_ok=True)
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
 
-    app_ver_file = BUILD_DIR / "mira_version_info.txt"
+    app_ver_file = BUILD_DIR / "airva_version_info.txt"
     write_version_info(
         app_ver_file,
-        "MIRA - Multi-agent Inspection for Research Artifacts",
-        "MIRA",
-        "MIRA.exe",
+        "AIRVA - Agents Independently Reproduce & Verify Analyses",
+        "AIRVA",
+        "AIRVA.exe",
     )
 
-    # 2. Build standalone MIRA.exe (onedir)
-    app_dist_dir = RELEASE_DIR / "MIRA"
+    # 2. Build standalone AIRVA.exe (onedir)
+    app_dist_dir = RELEASE_DIR / "AIRVA"
     if app_dist_dir.exists():
         shutil.rmtree(app_dist_dir)
 
@@ -109,7 +109,7 @@ def main() -> int:
         "--clean",
         "--onedir",
         "--windowed",
-        "--name", "MIRA",
+        "--name", "AIRVA",
         "--icon", str(ico_path),
         "--version-file", str(app_ver_file),
         "--distpath", str(RELEASE_DIR),
@@ -140,12 +140,12 @@ def main() -> int:
     ]
     run(pyinstaller_cmd)
 
-    mira_exe = app_dist_dir / "MIRA.exe"
-    if not mira_exe.exists():
-        raise RuntimeError(f"打包失败：未生成 {mira_exe}")
+    airva_exe = app_dist_dir / "AIRVA.exe"
+    if not airva_exe.exists():
+        raise RuntimeError(f"打包失败：未生成 {airva_exe}")
 
     # 3. Create zip payload for per-user Windows Installer
-    payload_zip = BUILD_DIR / "MIRA-payload.zip"
+    payload_zip = BUILD_DIR / "AIRVA-payload.zip"
     if payload_zip.exists():
         payload_zip.unlink()
     print(f"[build] Compressing {app_dist_dir} -> {payload_zip}", flush=True)
@@ -154,16 +154,16 @@ def main() -> int:
             if file_path.is_file():
                 zf.write(file_path, file_path.relative_to(app_dist_dir))
 
-    # 4. Build per-user Windows installer MIRA-Setup-0.2.0.exe
+    # 4. Build per-user Windows installer AIRVA-Setup-0.2.0.exe
     setup_ver_file = BUILD_DIR / "setup_version_info.txt"
     write_version_info(
         setup_ver_file,
-        f"MIRA {APP_VERSION} Per-User Windows Installer",
-        "MIRA-Setup",
-        f"MIRA-Setup-{APP_VERSION}.exe",
+        f"AIRVA {APP_VERSION} Per-User Windows Installer",
+        "AIRVA-Setup",
+        f"AIRVA-Setup-{APP_VERSION}.exe",
     )
 
-    installer_name = f"MIRA-Setup-{APP_VERSION}"
+    installer_name = f"AIRVA-Setup-{APP_VERSION}"
     setup_cmd = [
         str(pyinstaller_exe),
         "--noconfirm",
@@ -187,7 +187,7 @@ def main() -> int:
 
     # 5. Write release manifest
     manifest = {
-        "app_name": "MIRA",
+        "app_name": "AIRVA",
         "app_version": APP_VERSION,
         "signed": False,
         "signing_note": "未购买商业代码签名证书；Windows SmartScreen 首次运行可能提示未知发布者，属正常开源未签名包行为。",
@@ -196,9 +196,9 @@ def main() -> int:
         "artifacts": {
             "standalone_dir": str(app_dist_dir),
             "standalone_exe": {
-                "path": str(mira_exe),
-                "size_bytes": mira_exe.stat().st_size,
-                "sha256": sha256_file(mira_exe),
+                "path": str(airva_exe),
+                "size_bytes": airva_exe.stat().st_size,
+                "sha256": sha256_file(airva_exe),
             },
             "installer_exe": {
                 "path": str(setup_exe),

@@ -56,7 +56,7 @@ STUB_SCRIPT = str(Path(__file__).resolve().parent / "mock_stdio_agents.py")
 
 @pytest.fixture()
 def real_env(tmp_path: Path):
-    paths = RuntimePaths(tmp_path / "mira_real_review", workspace_mode="real")
+    paths = RuntimePaths(tmp_path / "airva_real_review", workspace_mode="real")
     app = create_app(runtime_paths=paths, seed=False, initial_mode="real")
     client = TestClient(app)
     headers = {"X-Workbench-Session": LOCAL_SESSION_TOKEN}
@@ -65,7 +65,7 @@ def real_env(tmp_path: Path):
 
 @pytest.fixture()
 def demo_env(tmp_path: Path):
-    paths = RuntimePaths(tmp_path / "mira_demo_review", workspace_mode="demo")
+    paths = RuntimePaths(tmp_path / "airva_demo_review", workspace_mode="demo")
     app = create_app(runtime_paths=paths, seed=True, initial_mode="demo")
     client = TestClient(app)
     headers = {"X-Workbench-Session": LOCAL_SESSION_TOKEN}
@@ -650,7 +650,7 @@ def test_codex_6ad_t29_scoped_telemetry_existing_open_vs_post_completion(demo_en
 def test_codex_d_strict_codex_app_server_requires_initialized_notification(tmp_path: Path):
     client = StdioJSONRPCClient([sys.executable, STUB_SCRIPT, "codex"], cwd=str(tmp_path))
     try:
-        client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
+        client.request("initialize", {"clientInfo": {"name": "AIRVA", "version": "0.2.0"}})
         with pytest.raises(StdioRPCError) as exc_info:
             client.request("thread/start", {"cwd": str(tmp_path)})
         assert "initialized" in str(exc_info.value)
@@ -1168,7 +1168,7 @@ def test_codex_5cb_s2_c10_v01_v03_s03_isolation_fail_and_s05_real_rpc_timeout(re
     # S05: StdioJSONRPCClient enforces real wall-clock timeout_s (not blocked forever in readline!)
     rpc = StdioJSONRPCClient([sys.executable, STUB_SCRIPT, "acp", "--delay-ms=650"], cwd=str(tmp_path), timeout_s=0.18)
     try:
-        rpc.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
+        rpc.request("initialize", {"clientInfo": {"name": "AIRVA", "version": "0.2.0"}})
         sess = rpc.request("session/new", {"cwd": str(tmp_path)})
         t0 = time.monotonic()
         with pytest.raises(StdioRPCError) as ei:

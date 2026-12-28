@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Launch MIRA (Multi-agent Inspection for Research Artifacts, M0) as a native Windows Desktop application.
+    Launch AIRVA (Agents Independently Reproduce & Verify Analyses) as a native Windows Desktop application.
     Runs the local-first FastAPI + SQLite backend in-process on a loopback port
     and opens the native Windows Edge WebView2 desktop window.
 #>
@@ -29,6 +29,6 @@ if ($RebuildFrontend -or -not (Test-Path $DistIndex)) {
     }
 }
 
-Write-Host "正在启动 MIRA 科研审图桌面工作台 (M0 离线回放模式)..."
+Write-Host "正在启动 AIRVA 智能体独立复现与核验分析桌面工作台..."
 & $PythonExe (Join-Path $RepoRoot "desktop\launcher.py")
 exit $LASTEXITCODE

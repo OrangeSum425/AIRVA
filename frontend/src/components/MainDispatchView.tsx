@@ -263,7 +263,7 @@ export function MainDispatchView({
         onToast('有一项关键决定需要确认，已同步至“待我处理”');
         if (apr) {
           void getDesktopBridge()?.notify(
-            'MIRA · 需要你的决定',
+            'AIRVA · 需要你的决定',
             `${project.name} 有待处理审批事项`,
             { project_id: project.id, task_id: task.id, approval_id: apr.id, view: 'inbox' }
           );

@@ -1,8 +1,8 @@
-# MIRA · Round 2（v0.2.0）验收报告与 Codex 复审交付包
+# AIRVA · Round 2（v0.2.0）验收报告与复审交付包
 
-> 依据：`NEON_HANDOFF.md`（v0.3.1）、`CODEX_REVIEW_23b1b82.md`、`CODEX_REVIEW_6ad844b.md` 与 `CODEX_REVIEW_5cb888e.md`  
-> 仓库：`https://github.com/OrangeSum425/mira`（分支 `main`）  
-> 演进基线：`c1ce2de`（M0 基线，保留于 [M0_ACCEPTANCE_REPORT.md](M0_ACCEPTANCE_REPORT.md)）→ `23b1b82` → `6ad844b` → `5cb888e` → 本次修订版  
+> 项目全称：**AIRVA**（**A**gents **I**ndependently **R**eproduce & **V**erify **A**nalyses · 智能体独立复现与核验分析）  
+> 仓库：`https://github.com/OrangeSum425/airva`（分支 `main`）  
+> 演进基线：`c1ce2de`（M0 基线，保留于 [M0_ACCEPTANCE_REPORT.md](M0_ACCEPTANCE_REPORT.md)）→ `23b1b82` → `6ad844b` → `5cb888e` → `8ceacca` → `a2787a8` → AIRVA 更名与全量复验版  
 > 测试环境：`Microsoft Windows 11 家庭版 中文版 10.0.26300` · `96 DPI (100%)` · Edge WebView2 · Python `3.12.9` · Node `v26.14.0`
 
 ---
@@ -56,7 +56,7 @@
 
 | 编号 | 验收项 | 当前状态 | 自动化测试 / 验证证据 | 边界说明 |
 |---|---|---|---|---|
-| **T01** | 离线冷启动零假项目、四家架构、真实/演示物理隔离 | **通过** | `test_t01_offline_startup_and_four_providers`, `test_t01_real_workspace_clean_and_isolated_demo_mode`, `R2_01` ([01_clean_cold_start_dark.png](evidence/round2/01_clean_cold_start_dark.png)) | 真实工作区 `real/mira.db` 与演示区 `demo/mira_demo.db` 物理分离 |
+| **T01** | 离线冷启动零假项目、四家架构、真实/演示物理隔离 | **通过** | `test_t01_offline_startup_and_four_providers`, `test_t01_real_workspace_clean_and_isolated_demo_mode`, `R2_01` ([01_clean_cold_start_dark.png](evidence/round2/01_clean_cold_start_dark.png)) | 真实工作区 `real/airva.db`（自动承接旧版 `MIRA/real/mira.db`）与演示区 `demo/airva_demo.db` 物理分离 |
 | **T02** | 跨图/表/公式联动与数据行顺序不变性 | **通过** | `test_t02_cross_figure_linkage_and_row_order_invariance`, `R2_05` | `换序验 ID` 不改变锚点对象绑定 |
 | **T03** | 重启后 UI 视图状态恢复与敏感思维链脱敏 | **通过** | `test_t03_ui_persistence_across_restart_and_scrubbing` | 落盘与传输均剥离 CoT 字段 |
 | **T04** | 输入/公式变更失效传播与缺失快照保护 | **通过** | `test_t04_invalidation_scenarios_and_missing_snapshot`, `test_desktop_api_missing_snapshot_guard_and_info` | 缺失快照返回阻断提示而非空白崩溃 |
@@ -75,7 +75,7 @@
 | **T17** | 本机 Agent 受控探测、只读隔离抽检与配置持久化 | **本地桩通过 / 外部 CLI 未验** | `test_codex_6ad_p0_2_*`, `test_codex_5cb_s2_*` (`S03`), `SettingsAgentsView.tsx` | 本机未全局安装商用 CLI，已提供受控探测与隔离抽检按钮 |
 | **T18** | 单 Agent 直接会话、目录绑定冲突与实时直答 | **本地桩通过 / 外部 CLI 未验** | `test_t18_t19_direct_session_and_three_resume_modes`, `test_codex_6ad_p0_2_*` | 详见第 2 节三栏对照 |
 | **T19** | 三类会话恢复（`live_resume` / `history_only` / `manual_handoff`） | **通过** | `test_t18_t19_direct_session_and_three_resume_modes` | 真实模式未实连或无远端句柄时 `live_resume` 诚实返回 `resumed_native_context=False` |
-| **T20** | Windows 独立 EXE、安装包、覆盖升级与卸载保数据 | **通过** | `MIRA-Setup-0.2.0.exe` 脱离源码树实测（见第 3 节） | System32-only PATH 下 `10/10` 通过；覆盖升级与卸载保数据通过 |
+| **T20** | Windows 独立 EXE、安装包、覆盖升级与卸载保数据 | **通过** | `AIRVA-Setup-0.2.0.exe` 脱离源码树实测（见第 3 节） | System32-only PATH 下 `11/11` 通过（含 6 语言切换）；覆盖升级与卸载保数据通过 |
 | **T21** | 单实例互斥、端口冲突自适应、窗口几何持久化与托盘驻留 | **自动化通过 / 托盘手工待复核** | `test_desktop_shell.py` (4 项) | 托盘右键退出建议在目标桌面手工点验 |
 | **T22** | 系统通知多条目队列、深链直达与不丢草稿 | **自动化通过 / 系统弹窗待复核** | `test_desktop_notification_target_deeplink`, `R2_09`, 托盘“待处理通知队列”子菜单 | API 队列与 WebView 深链通过；Windows 原生弹窗点击需交互环境复核 |
 | **T23** | 旧版平铺数据库安全迁移、中断回滚与幂等防重 | **通过** | `test_t23_legacy_migration_backup_isolation_and_idempotency` | 旧演示数据自动归入演示区，不污染真实工作区 |
@@ -108,8 +108,8 @@
 
 | 交付物 | 本地产物路径 | 大小 | SHA-256 | 签名状态 |
 |---|---|---|---|---|
-| 独立可执行程序 | `release/MIRA/MIRA.exe`（含 `_internal/`） | 10,086,470 B | `81dd9e1919cd0e44bbe1a7df98bc599833719db3395f391b8086742291052b28` | 未签名（开源未购证书） |
-| 单用户安装包 | `release/MIRA-Setup-0.2.0.exe` | 49,282,880 B | `d0f5e0d9deda3432f0fa4c97b56a845dcf0a509b90ed88cda119dd3199327310` | 未签名（首次运行 SmartScreen 提示属预期） |
+| 独立可执行程序 | `release/AIRVA/AIRVA.exe`（含 `_internal/`） | 10,112,354 B | `595eacde6a788433aadeaa286ae953938cfa232d4b8c568f60350737ba27ffee` | 未签名（开源未购证书） |
+| 单用户安装包 | `release/AIRVA-Setup-0.2.0.exe` | 49,334,731 B | `d77265b0dedd700b768688e5d286ae31d06cfb86b1c61f5f986d34b599ef73f1` | 未签名（首次运行 SmartScreen 提示属预期） |
 
 - **复现构建命令**：
   ```powershell
@@ -117,19 +117,19 @@
   backend\.venv\Scripts\python.exe scripts\build_windows_release.py
   ```
 - **独立隔离验证结果（脱离源码树与 `.venv`，`PATH=C:\Windows\System32;C:\Windows`）**：
-  1. 静默安装（`INSTALL_EXIT=0`）释放 `MIRA.exe` 与 `Uninstall-MIRA.exe`。
-  2. 无 Python/Node 环境下执行 `MIRA.exe --smoke-test`（`SMOKE_EXIT=0`）：**10/10 断言通过，0 JS 报错**，含新增 `R2_05` 几何无遮挡校验（`tagOverlapsOtherPin=false`），报告归档于 [desktop_smoke_report.json](evidence/round2/desktop_smoke_report.json)。
-  3. 覆盖升级前后 `UserData\real\mira.db` 的 SHA-256 完全一致（`UPGRADE_EXIT=0, UPGRADE_PRESERVED=True`）。
-  4. 静默卸载后 `MIRA.exe` 与安装目录完整清除（`UNINSTALL_EXIT=0, PROG_REMOVED=True, DIR_REMOVED=True`），`UserData\real\mira.db` 完整保留（`DATA_KEPT=True`）。
+  1. 静默安装（`INSTALL_EXIT=0`）释放 `AIRVA.exe` 与 `Uninstall-AIRVA.exe`。
+  2. 无 Python/Node 环境下执行 `AIRVA.exe --smoke-test`（`SMOKE_EXIT=0`）：**11/11 断言通过，0 JS 报错**，含 `R2_05` 几何无遮挡校验（`tagOverlapsOtherPin=false`）与 `R2_10_i18n_six_languages`（6 种界面语言切换），报告归档于 [desktop_smoke_report.json](evidence/round2/desktop_smoke_report.json)。
+  3. 覆盖升级前后 `UserData\real\airva.db` 的 SHA-256 完全一致（`UPGRADE_EXIT=0, UPGRADE_PRESERVED=True`）。
+  4. 静默卸载后 `AIRVA.exe` 与安装目录完整清除（`UNINSTALL_EXIT=0, PROG_REMOVED=True, DIR_REMOVED=True`），`UserData\real\airva.db` 完整保留（`DATA_KEPT=True`）。
 
 ---
 
 ## 4. 自动化测试与归档实窗截图
 
-- **Windows 完整后端套件**：`pytest -v` → **42/42 通过**（23.51s，含全部 `23b1b82`、`6ad844b` 与 `5cb888e` 反例回归）
-- **Linux CI 对等测试集**：`pytest -q --ignore=tests/test_desktop_shell.py` → **38/38 通过**（23.89s）
+- **Windows 完整后端套件**：`pytest -v` → **43/43 通过**（23.52s，含通用科研问题主 Agent + 独立审核方异步核对及全部反例回归）
+- **Linux CI 对等测试集**：`pytest -q --ignore=tests/test_desktop_shell.py` → **39/39 通过**（25.29s）
 - **前端类型检查与生产构建**：`tsc -b && vite build` → **0 错误通过**
-- **独立打包版实窗验收**：`MIRA.exe --smoke-test`（System32-only PATH）→ **10/10 通过**（0 JS 报错，`tagOverlapsOtherPin=false`）
+- **独立打包版实窗验收**：`AIRVA.exe --smoke-test`（System32-only PATH）→ **11/11 通过**（0 JS 报错，`tagOverlapsOtherPin=false`，6 语言切换通过）
 
 | 页面 / 状态 | 深色模式实测截图 | 浅色模式实测截图 |
 |---|---|---|

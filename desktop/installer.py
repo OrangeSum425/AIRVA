@@ -1,10 +1,10 @@
-"""MIRA — Per-User Windows Installer & Uninstaller (MIRA-Setup-0.2.0.exe).
+"""AIRVA — Per-User Windows Installer & Uninstaller (AIRVA-Setup-0.2.0.exe).
 
 Design goals (Section 3.1–3.2, T20):
-- Per-user installation under %LOCALAPPDATA%\\Programs\\MIRA\\ (no admin UAC required)
-- Bundles MIRA standalone payload (MIRA.exe + _internal + frontend/dist + synthetic data)
+- Per-user installation under %LOCALAPPDATA%\\Programs\\AIRVA\\ (no admin UAC required)
+- Bundles AIRVA standalone payload (AIRVA.exe + _internal + frontend/dist + synthetic data)
 - Creates Start Menu shortcut, optional Desktop shortcut, and HKCU Uninstall registry entry
-- Preserves %LOCALAPPDATA%\\MIRA\\ user data on both upgrade AND uninstall
+- Preserves %LOCALAPPDATA%\\AIRVA\\ user data on both upgrade AND uninstall
 - Supports interactive GUI and --silent / --uninstall CLI flags for reproducible verification
 """
 
@@ -19,11 +19,11 @@ import sys
 import zipfile
 from pathlib import Path
 
-APP_NAME = "MIRA"
-APP_DISPLAY_NAME = "MIRA · 多 Agent 科研协作工作台"
+APP_NAME = "AIRVA"
+APP_DISPLAY_NAME = "AIRVA · 智能体独立复现与核验分析"
 APP_VERSION = "0.2.0"
-PUBLISHER = "MIRA Open Source"
-UNINSTALL_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MIRA"
+PUBLISHER = "AIRVA Open Source"
+UNINSTALL_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AIRVA"
 
 
 def default_install_dir() -> Path:
@@ -47,8 +47,8 @@ def desktop_shortcut_path() -> Path:
 
 def payload_zip_path() -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        return Path(sys._MEIPASS) / "MIRA-payload.zip"
-    return Path(__file__).resolve().parent.parent / "build" / "MIRA-payload.zip"
+        return Path(sys._MEIPASS) / "AIRVA-payload.zip"
+    return Path(__file__).resolve().parent.parent / "build" / "AIRVA-payload.zip"
 
 
 def create_windows_shortcut(lnk_path: Path, target_exe: Path, icon_path: Path, description: str) -> None:
@@ -119,7 +119,7 @@ def perform_install(
     with zipfile.ZipFile(zip_src, "r") as zf:
         zf.extractall(staging_dir)
 
-    # Replace old binaries cleanly while NEVER touching %LOCALAPPDATA%\MIRA user data!
+    # Replace old binaries cleanly while NEVER touching %LOCALAPPDATA%\AIRVA user data!
     if install_dir.exists():
         backup_old = install_dir.parent / f".{install_dir.name}_prev"
         if backup_old.exists():
@@ -135,13 +135,13 @@ def perform_install(
     else:
         shutil.move(str(staging_dir), str(install_dir))
 
-    target_exe = install_dir / "MIRA.exe"
-    icon_path = install_dir / "_internal" / "desktop" / "assets" / "MIRA.ico"
+    target_exe = install_dir / "AIRVA.exe"
+    icon_path = install_dir / "_internal" / "desktop" / "assets" / "AIRVA.ico"
     if not icon_path.exists():
         icon_path = target_exe
 
-    # Copy self as Uninstall-MIRA.exe when frozen
-    uninstaller_exe = install_dir / "Uninstall-MIRA.exe"
+    # Copy self as Uninstall-AIRVA.exe when frozen
+    uninstaller_exe = install_dir / "Uninstall-AIRVA.exe"
     if getattr(sys, "frozen", False):
         shutil.copy2(sys.executable, uninstaller_exe)
 
@@ -214,7 +214,7 @@ def perform_uninstall(
         else:
             shutil.rmtree(install_dir, ignore_errors=True)
 
-    # STRICT RULE: User data under %LOCALAPPDATA%\MIRA is NEVER deleted automatically!
+    # STRICT RULE: User data under %LOCALAPPDATA%\AIRVA is NEVER deleted automatically!
     return {
         "removed_install_dir": str(install_dir),
         "preserved_user_data_dir": str(user_data_dir()),
@@ -238,14 +238,14 @@ def run_gui(is_uninstall: bool, initial_dir: Path) -> int:
 
     tk.Label(
         root,
-        text=f"{'卸载' if is_uninstall else '安装'} MIRA {APP_VERSION}",
+        text=f"{'卸载' if is_uninstall else '安装'} AIRVA {APP_VERSION}",
         font=("Microsoft YaHei UI", 16, "bold"),
         bg="#141414",
         fg=fg_main,
     ).pack(anchor="w", padx=24, pady=(22, 4))
 
     subtitle = (
-        "仅移除 MIRA 程序文件与快捷方式；您的项目配置、数据库与历史记录将完整保留。"
+        "仅移除 AIRVA 程序文件与快捷方式；您的项目配置、数据库与历史记录将完整保留。"
         if is_uninstall
         else "单用户安装（无需管理员权限），程序目录与个人数据目录完全分离。"
     )
@@ -298,7 +298,7 @@ def run_gui(is_uninstall: bool, initial_dir: Path) -> int:
         ).pack(anchor="w", padx=24, pady=(10, 2))
         tk.Checkbutton(
             root,
-            text="安装完成后立即启动 MIRA",
+            text="安装完成后立即启动 AIRVA",
             variable=launch_var,
             bg="#141414",
             fg=fg_main,
@@ -333,18 +333,18 @@ def run_gui(is_uninstall: bool, initial_dir: Path) -> int:
                 res = perform_uninstall(target)
                 messagebox.showinfo(
                     "卸载完成",
-                    f"已移除 MIRA 程序文件与快捷方式。\n\n已完整保留用户数据目录：\n{res['preserved_user_data_dir']}",
+                    f"已移除 AIRVA 程序文件与快捷方式。\n\n已完整保留用户数据目录：\n{res['preserved_user_data_dir']}",
                 )
                 root.destroy()
             else:
-                status_var.set("正在安装 MIRA，请稍候…")
+                status_var.set("正在安装 AIRVA，请稍候…")
                 root.update()
                 res = perform_install(target, create_desktop_shortcut=desktop_var.get())
                 if launch_var.get():
                     subprocess.Popen([res["executable"]], cwd=res["install_dir"])
                 messagebox.showinfo(
                     "安装完成",
-                    f"MIRA {APP_VERSION} 已安装到：\n{res['install_dir']}\n\n个人数据保存在：\n{res['user_data_dir']}",
+                    f"AIRVA {APP_VERSION} 已安装到：\n{res['install_dir']}\n\n个人数据保存在：\n{res['user_data_dir']}",
                 )
                 root.destroy()
         except Exception as exc:
@@ -382,7 +382,7 @@ def run_gui(is_uninstall: bool, initial_dir: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=f"{APP_NAME} {APP_VERSION} Per-User Windows Installer")
     parser.add_argument("--silent", action="store_true", help="Run silently without GUI")
-    parser.add_argument("--uninstall", action="store_true", help="Uninstall MIRA while preserving user data")
+    parser.add_argument("--uninstall", action="store_true", help="Uninstall AIRVA while preserving user data")
     parser.add_argument("--install-dir", type=str, default=None, help="Target installation directory")
     parser.add_argument("--no-desktop-shortcut", action="store_true", help="Skip creating Desktop shortcut")
     parser.add_argument("--no-register", action="store_true", help="Skip Start Menu/Desktop/Registry writes (for isolated test)")

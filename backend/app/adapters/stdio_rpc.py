@@ -119,7 +119,7 @@ class StdioJSONRPCClient:
         )
         self._reader_thread = threading.Thread(
             target=self._stdout_reader_loop,
-            name="mira-stdio-reader",
+            name="airva-stdio-reader",
             daemon=True,
         )
         self._reader_thread.start()
@@ -354,7 +354,7 @@ def run_codex_app_server_lifecycle(
     """
     client = StdioJSONRPCClient(argv, cwd=cwd)
     try:
-        init = client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
+        init = client.request("initialize", {"clientInfo": {"name": "AIRVA", "version": "0.2.0"}})
         # Official protocol requires client `initialized` notification before thread/start!
         client.notify("initialized", {})
 
@@ -416,7 +416,7 @@ def run_acp_lifecycle(
     """Execute full ACP JSON-RPC initialize, session/new, session/prompt, permission, resume & cancel test."""
     client = StdioJSONRPCClient(argv, cwd=cwd)
     try:
-        init = client.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "MIRA", "version": "0.2.0"}})
+        init = client.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "AIRVA", "version": "0.2.0"}})
         sess = client.request("session/new", {"cwd": cwd, "model": model_id, "thinking_level": reasoning_effort})
         sid = str(sess.get("sessionId") or "")
         turn = client.request(
@@ -499,12 +499,12 @@ def probe_stdio_readiness_stages(
     try:
         client = StdioJSONRPCClient([resolved, *args], cwd=cwd, timeout_s=8.0)
         if protocol == "codex_app_server":
-            init = client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
+            init = client.request("initialize", {"clientInfo": {"name": "AIRVA", "version": "0.2.0"}})
             client.notify("initialized", {})
         else:
             init = client.request(
                 "initialize",
-                {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "MIRA", "version": "0.2.0"}},
+                {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "AIRVA", "version": "0.2.0"}},
             )
         stages["handshake_verified"] = True
         stages["handshake_info"] = init

@@ -34,9 +34,12 @@ def migrate_legacy_runtime(
     src_dir = source_runtime_dir.resolve()
     src_db = src_dir / "workbench.db"
     if not src_db.exists():
-        # Also allow pointing directly to a nested real/mira.db or .db file
+        # Also allow pointing directly to a nested real/airva.db, legacy real/mira.db, or .db file
         if src_dir.is_file() and src_dir.suffix == ".db":
             src_db = src_dir
+            src_dir = src_db.parent
+        elif (src_dir / "real" / "airva.db").exists():
+            src_db = src_dir / "real" / "airva.db"
             src_dir = src_db.parent
         elif (src_dir / "real" / "mira.db").exists():
             src_db = src_dir / "real" / "mira.db"
@@ -80,7 +83,7 @@ def migrate_legacy_runtime(
 
             migrated_counts = {"real_projects": 0, "demo_projects": 0, "tasks": 0, "findings": 0, "snapshots": 0}
 
-            # Route real projects -> real/mira.db, legacy demo projects -> demo/mira.db (ZERO cross-contamination!)
+            # Route real projects -> real/airva.db, legacy demo projects -> demo/airva.db (ZERO cross-contamination!)
             for bucket, bucket_projects in (("real", real_projects), ("demo", demo_projects)):
                 if not bucket_projects:
                     continue

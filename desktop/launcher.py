@@ -1,8 +1,8 @@
-"""MIRA — Native Windows Desktop Application Launcher (v0.2.0 · Round 2).
+"""AIRVA — Native Windows Desktop Application Launcher (v0.2.0).
 
-Multi-agent Inspection for Research Artifacts.
+Agents Independently Reproduce & Verify Analyses.
 Native Edge WebView2 desktop shell featuring:
-- User data physically separated from installation dir (%LOCALAPPDATA%\\MIRA\\)
+- User data physically separated from installation dir (%LOCALAPPDATA%\\AIRVA\\)
 - Clean real workspace cold start (zero fake projects) + isolated Demo workspace
 - Per-user Win32 single-instance lock bringing existing window to front on second launch
 - Pre-paint dark/light/system theme initialization (zero dark-start white flash)
@@ -51,13 +51,13 @@ def find_free_loopback_port() -> int:
 
 def show_diagnostic_error(title: str, message: str, log_dir: Path | None = None) -> None:
     diag_id = secrets.token_hex(4).upper()
-    full_msg = f"{message}\n\n诊断编号：MIRA-{diag_id}"
+    full_msg = f"{message}\n\n诊断编号：AIRVA-{diag_id}"
     if log_dir:
         try:
             log_dir.mkdir(parents=True, exist_ok=True)
             log_file = log_dir / "diagnostics.log"
             with log_file.open("a", encoding="utf-8") as fh:
-                fh.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] MIRA-{diag_id} {title}\n{message}\n")
+                fh.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] AIRVA-{diag_id} {title}\n{message}\n")
             full_msg += f"\n日志路径：{log_file}"
         except Exception:
             pass
@@ -301,7 +301,7 @@ class SingleInstanceGuard:
         self._data_root = data_root.resolve()
         self._wake_file = self._data_root / "instance_wake.json"
         digest = hashlib.sha256(str(self._data_root).lower().encode("utf-8")).hexdigest()[:12]
-        self._mutex_name = f"Local\\MIRA_Desktop_SingleInstance_{digest}"
+        self._mutex_name = f"Local\\AIRVA_Desktop_SingleInstance_{digest}"
         self._handle: int | None = None
 
     def try_acquire(self) -> bool:
@@ -335,7 +335,7 @@ class SingleInstanceGuard:
                 port = int(info["port"])
                 tok = str(info["wake_token"])
                 req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/__mira_wake",
+                    f"http://127.0.0.1:{port}/__airva_wake",
                     data=json.dumps({"wake_token": tok}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -424,7 +424,7 @@ class DesktopApi:
             try:
                 parsed = json.loads(target_json)
                 if isinstance(parsed, dict):
-                    parsed_target = {**parsed, "notification_id": notif_id, "title": (str(title) or "MIRA")[:60]}
+                    parsed_target = {**parsed, "notification_id": notif_id, "title": (str(title) or "AIRVA")[:60]}
                     self._latest_target = parsed_target
                     self._notification_targets.append(parsed_target)
                     # Keep bounded FIFO history (last 20) so older notifications A remain clickable even after B arrives
@@ -438,7 +438,7 @@ class DesktopApi:
         if tray is not None:
             try:
                 # Safe non-sensitive notification (no private file paths or body leaks; never steals focus)
-                safe_title = (str(title) or "MIRA")[:60]
+                safe_title = (str(title) or "AIRVA")[:60]
                 safe_body = (str(body) or "有新的待处理事项")[:120]
                 tray.notify(safe_body, safe_title)
                 return {"ok": True, "notificationId": notif_id, "hasTarget": bool(parsed_target)}
@@ -462,7 +462,7 @@ class DesktopApi:
         try:
             payload = json.dumps(chosen, ensure_ascii=False)
             self._window.evaluate_js(
-                f"window.__miraNavigateTarget && window.__miraNavigateTarget({payload})"
+                f"window.__airvaNavigateTarget && window.__airvaNavigateTarget({payload})"
             )
             return True
         except Exception:
@@ -578,14 +578,14 @@ def start_system_tray(
             return items
 
         menu = pystray.Menu(
-            pystray.MenuItem("显示 MIRA", lambda _icon, _item: on_show(), default=True),
+            pystray.MenuItem("显示 AIRVA", lambda _icon, _item: on_show(), default=True),
             pystray.MenuItem("查看最新待处理", lambda _icon, _item: on_open_latest_target()),
             pystray.MenuItem("待处理通知队列", pystray.Menu(lambda: _recent_notification_items())),
-            pystray.MenuItem("退出 MIRA", lambda _icon, _item: on_quit()),
+            pystray.MenuItem("退出 AIRVA", lambda _icon, _item: on_quit()),
         )
-        icon = pystray.Icon("MIRA", image, "MIRA · 多 Agent 科研协作工作台", menu)
+        icon = pystray.Icon("AIRVA", image, "AIRVA · 智能体独立复现与核验分析", menu)
         tray_holder["icon"] = icon
-        t = threading.Thread(target=icon.run, name="mira-tray", daemon=True)
+        t = threading.Thread(target=icon.run, name="airva-tray", daemon=True)
         t.start()
     except Exception:
         pass
@@ -941,7 +941,7 @@ def run_desktop_smoke(
         snap("11_narrow_960_dark")
 
         # 9. Notification deep-link navigation (T22)
-        js("window.__miraNavigateTarget && window.__miraNavigateTarget({ view: 'inbox' })")
+        js("window.__airvaNavigateTarget && window.__airvaNavigateTarget({ view: 'inbox' })")
         time.sleep(0.35)
         dl = js("Boolean(document.querySelector('[data-testid=\"inbox-view\"]'))")
         record("R2_09_notification_deeplink", bool(dl), {"navigatedToInbox": bool(dl)})
@@ -968,7 +968,7 @@ def run_desktop_smoke(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="MIRA — Multi-agent Inspection for Research Artifacts")
+    parser = argparse.ArgumentParser(description="AIRVA — Agents Independently Reproduce & Verify Analyses")
     parser.add_argument("--smoke-test", action="store_true", help="Run automated desktop verification and exit")
     parser.add_argument("--capture-dir", type=str, default=None, help="Directory to save desktop screenshots")
     parser.add_argument("--runtime-dir", type=str, default=None, help="Override user data directory")
@@ -990,13 +990,13 @@ def main() -> int:
 
     if not (FRONTEND_DIST_DIR / "index.html").exists():
         show_diagnostic_error(
-            "MIRA 启动失败",
-            f"未找到前端静态资源：{FRONTEND_DIST_DIR / 'index.html'}\n请重新安装 MIRA 或先构建前端资源。",
+            "AIRVA 启动失败",
+            f"未找到前端静态资源：{FRONTEND_DIST_DIR / 'index.html'}\n请重新安装 AIRVA 或先构建前端资源。",
             logs_dir,
         )
         return 1
 
-    window_title = "MIRA · 多 Agent 科研协作工作台"
+    window_title = "AIRVA · 智能体独立复现与核验分析"
     instance_guard = SingleInstanceGuard(base_paths.base_dir)
     if not args.smoke_test and not args.allow_multiple:
         if not instance_guard.try_acquire():
@@ -1007,7 +1007,7 @@ def main() -> int:
         fastapi_app = create_app(runtime_paths=base_paths, seed=bool(args.demo))
     except Exception as exc:
         instance_guard.release()
-        show_diagnostic_error("MIRA 数据初始化失败", f"无法打开本地工作区数据库：\n{exc}\n{traceback.format_exc(limit=3)}", logs_dir)
+        show_diagnostic_error("AIRVA 数据初始化失败", f"无法打开本地工作区数据库：\n{exc}\n{traceback.format_exc(limit=3)}", logs_dir)
         return 1
 
     # Add internal loopback wake endpoint for single-instance focus restoration
@@ -1029,8 +1029,8 @@ def main() -> int:
     from fastapi import Request
     from fastapi.responses import JSONResponse
 
-    @fastapi_app.post("/__mira_wake")
-    async def mira_wake(request: Request):
+    @fastapi_app.post("/__airva_wake")
+    async def airva_wake(request: Request):
         body = await request.json()
         if body.get("wake_token") != wake_token:
             return JSONResponse(status_code=403, content={"ok": False})
@@ -1048,7 +1048,7 @@ def main() -> int:
         access_log=False,
     )
     server = uvicorn.Server(uvi_config)
-    server_thread = threading.Thread(target=server.run, name="mira-local-api", daemon=True)
+    server_thread = threading.Thread(target=server.run, name="airva-local-api", daemon=True)
     server_thread.start()
 
     deadline = time.time() + 10.0
@@ -1057,15 +1057,15 @@ def main() -> int:
 
     if not server.started:
         instance_guard.release()
-        show_diagnostic_error("MIRA 本地服务启动失败", f"本地回环端口 127.0.0.1:{port} 未能就绪。", logs_dir)
+        show_diagnostic_error("AIRVA 本地服务启动失败", f"本地回环端口 127.0.0.1:{port} 未能就绪。", logs_dir)
         return 1
 
     geom_file = base_paths.window_state_path
     geom = load_window_geometry(geom_file)
     start_dark = read_persisted_theme_is_dark(fastapi_app.state.paths.db_path)
 
-    ico_path = BUNDLE_ROOT / "desktop" / "assets" / "MIRA.ico"
-    png_path = BUNDLE_ROOT / "desktop" / "assets" / "MIRA.png"
+    ico_path = BUNDLE_ROOT / "desktop" / "assets" / "AIRVA.ico"
+    png_path = BUNDLE_ROOT / "desktop" / "assets" / "AIRVA.png"
 
     js_api = DesktopApi(fastapi_app, port, session_token, window_title, tray_holder)
     window = webview.create_window(
@@ -1116,7 +1116,7 @@ def main() -> int:
                 tray = tray_holder.get("icon")
                 if tray is not None:
                     try:
-                        tray.notify("后台任务或待审批事项将继续运行，右键托盘可完全退出。", "MIRA 已最小化到托盘")
+                        tray.notify("后台任务或待审批事项将继续运行，右键托盘可完全退出。", "AIRVA 已最小化到托盘")
                     except Exception:
                         pass
                 return False
@@ -1155,7 +1155,7 @@ def main() -> int:
             webview.start(gui="edgechromium", debug=False)
     except Exception as exc:
         show_diagnostic_error(
-            "MIRA 桌面界面运行异常",
+            "AIRVA 桌面界面运行异常",
             f"WebView2 桌面外壳未能启动（请确认系统已安装 Microsoft Edge WebView2 Runtime）：\n{exc}",
             logs_dir,
         )

@@ -45,7 +45,7 @@ class RootErrorBoundary extends React.Component<
               gap: 10,
             }}
           >
-            <strong style={{ fontSize: 16, color: '#F0847D' }}>MIRA 界面渲染异常</strong>
+            <strong style={{ fontSize: 16, color: '#F0847D' }}>AIRVA 界面渲染异常</strong>
             <div style={{ fontSize: 13, color: '#B4B3B0' }}>
               已捕获未处理的前端异常，本地数据与后台任务未受损。可尝试刷新界面恢复：
             </div>

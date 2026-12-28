@@ -3,11 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>MIRA · 多 Agent 科研协作工作台</title>
+    <title>AIRVA · 智能体独立复现与核验分析</title>
     <script>
       (function () {
         try {
-          var pref = localStorage.getItem('mira_theme_pref') || 'dark';
+          var pref =
+            localStorage.getItem('airva_theme_pref') ||
+            localStorage.getItem('mira_theme_pref') ||
+            'dark';
           var resolved = pref;
           if (pref === 'system') {
             resolved =

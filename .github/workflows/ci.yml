@@ -1,4 +1,4 @@
-name: MIRA CI
+name: AIRVA CI
 
 on:
   push:

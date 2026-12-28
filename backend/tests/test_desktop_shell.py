@@ -34,15 +34,15 @@ def test_desktop_port_and_geometry_persistence(tmp_path: Path):
 
 def test_single_instance_mutex_blocks_duplicate_launch(tmp_path: Path):
     mod = _load_launcher_module()
-    g1 = mod.SingleInstanceGuard(tmp_path / "mira_user_data")
-    g2 = mod.SingleInstanceGuard(tmp_path / "mira_user_data")
+    g1 = mod.SingleInstanceGuard(tmp_path / "airva_user_data")
+    g2 = mod.SingleInstanceGuard(tmp_path / "airva_user_data")
     try:
         assert g1.try_acquire() is True
         assert g2.try_acquire() is False
     finally:
         g1.release()
     # After release, a new instance can acquire cleanly
-    g3 = mod.SingleInstanceGuard(tmp_path / "mira_user_data")
+    g3 = mod.SingleInstanceGuard(tmp_path / "airva_user_data")
     try:
         assert g3.try_acquire() is True
     finally:
@@ -119,7 +119,7 @@ def test_desktop_notification_target_deeplink(tmp_path: Path):
 
     # Click OLDER Notification A first -> routes strictly back to Project A's approval while Project B draft stays intact!
     assert api.navigate_to_notification(na["notificationId"]) is True
-    assert p1["id"] in captured_js[-1] and a1["id"] in captured_js[-1] and "__miraNavigateTarget" in captured_js[-1]
+    assert p1["id"] in captured_js[-1] and a1["id"] in captured_js[-1] and "__airvaNavigateTarget" in captured_js[-1]
     assert client.get(f"/api/sessions/{sess_b['id']}").json()["view"]["draft_text"] == "项目B未发送草稿_KEEP"
 
     # Click Notification B (expired) -> navigates to read-only expired item (409 on decision!)

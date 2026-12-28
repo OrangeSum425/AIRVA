@@ -1,7 +1,7 @@
 [project]
-name = "mira-backend"
-version = "0.1.0"
-description = "MIRA (Multi-agent Inspection for Research Artifacts) — local-first scientific figure review and audit workbench"
+name = "airva-backend"
+version = "0.2.0"
+description = "AIRVA (Agents Independently Reproduce & Verify Analyses) — local-first multi-agent scientific verification workbench"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",

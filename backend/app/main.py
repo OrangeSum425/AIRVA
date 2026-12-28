@@ -94,7 +94,7 @@ def create_app(
     ctx = WorkspaceContext(paths, initial_mode=mode, seed_initial_demo=(mode == "demo" and seed))
 
     app = FastAPI(
-        title="MIRA — Multi-agent Inspection for Research Artifacts (v0.2.0)",
+        title="AIRVA — Agents Independently Reproduce & Verify Analyses (v0.2.0)",
         version="0.2.0",
         docs_url="/api/docs",
         redoc_url=None,

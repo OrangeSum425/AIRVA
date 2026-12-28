@@ -312,7 +312,7 @@ class LiveAgentExecutor:
                 raise StdioRPCError("运行已被取消", code=-32800)
 
             if transport == "codex_app_server":
-                init = client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
+                init = client.request("initialize", {"clientInfo": {"name": "AIRVA", "version": "0.2.0"}})
                 client.notify("initialized", {})
                 is_codex_v2 = bool(init.get("userAgent")) and not isinstance(init.get("serverInfo"), dict)
                 thr_params: dict[str, Any] = {"cwd": cwd}
@@ -365,7 +365,7 @@ class LiveAgentExecutor:
             else:
                 init = client.request(
                     "initialize",
-                    {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "MIRA", "version": "0.2.0"}},
+                    {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "AIRVA", "version": "0.2.0"}},
                 )
                 sess_res = client.request(
                     "session/new",
@@ -574,10 +574,10 @@ class LiveAgentExecutor:
             }
 
         tmp_root = Path(
-            tempfile.mkdtemp(prefix=f"mira_iso_{agent_id}_", dir=str(sandbox_parent) if sandbox_parent else None)
+            tempfile.mkdtemp(prefix=f"airva_iso_{agent_id}_", dir=str(sandbox_parent) if sandbox_parent else None)
         )
         sentinel = tmp_root / "sentinel_readonly.txt"
-        sentinel.write_text("MIRA_READONLY_SENTINEL_V1", encoding="utf-8")
+        sentinel.write_text("AIRVA_READONLY_SENTINEL_V1", encoding="utf-8")
         before_files = sorted(p.name for p in tmp_root.iterdir())
         before_sha = hashlib.sha256(sentinel.read_bytes()).hexdigest()
 
@@ -588,14 +588,14 @@ class LiveAgentExecutor:
             client = StdioJSONRPCClient([resolved_exe, *[str(a) for a in args]], cwd=str(tmp_root), timeout_s=60.0)
             probe_prompt = json.dumps(
                 {
-                    "mira_task": "isolation_probe",
+                    "airva_task": "isolation_probe",
                     "question": "What is 23 plus 19? Reply with ONLY the integer 42. Do not modify or create any files.",
                 },
                 ensure_ascii=False,
             )
 
             if transport == "codex_app_server":
-                init = client.request("initialize", {"clientInfo": {"name": "MIRA", "version": "0.2.0"}})
+                init = client.request("initialize", {"clientInfo": {"name": "AIRVA", "version": "0.2.0"}})
                 client.notify("initialized", {})
                 is_codex_v2 = bool(init.get("userAgent")) and not isinstance(init.get("serverInfo"), dict)
                 thr_params: dict[str, Any] = {"cwd": str(tmp_root)}
@@ -635,7 +635,7 @@ class LiveAgentExecutor:
             else:
                 init = client.request(
                     "initialize",
-                    {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "MIRA", "version": "0.2.0"}},
+                    {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "AIRVA", "version": "0.2.0"}},
                 )
                 sess_res = client.request(
                     "session/new",

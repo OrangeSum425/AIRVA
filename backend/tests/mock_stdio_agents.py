@@ -10,8 +10,8 @@ Supports:
   `session/resume`, `session/cancel`.
 - Honest task computation for live-chain integration tests:
   * Arithmetic direct questions (e.g. `What is 23 plus 19?` -> `42`)
-  * `mira_task == "isolation_probe"` -> emits read-only answer `42` without touching filesystem
-  * `mira_task == "author_dual_window"` / `"review_dual_window"` -> actually reads the bound JSON file in `cwd`,
+  * `airva_task == "isolation_probe"` -> emits read-only answer `42` without touching filesystem
+  * `airva_task == "author_dual_window"` / `"review_dual_window"` -> actually reads the bound JSON file in `cwd`,
     supports controlled mistake/revision (`--bad-author-first`) and rejection (`--reject-review`) flags!
 - Injects forbidden `thinking` / `reasoning_content` fields to prove client CoT scrubbing.
 """
@@ -59,18 +59,18 @@ def _compute_real_task_reply(
     flags: set[str],
     decision: str,
 ) -> str:
-    # Try structured MIRA task JSON envelope
+    # Try structured AIRVA task JSON envelope (also accepts legacy mira_task key)
     env_obj = None
     if prompt_text.startswith("{") and prompt_text.endswith("}"):
         try:
             parsed = json.loads(prompt_text)
-            if isinstance(parsed, dict) and "mira_task" in parsed:
+            if isinstance(parsed, dict) and ("airva_task" in parsed or "mira_task" in parsed):
                 env_obj = parsed
         except Exception:
             env_obj = None
 
     if env_obj:
-        kind = str(env_obj.get("mira_task") or "")
+        kind = str(env_obj.get("airva_task") or env_obj.get("mira_task") or "")
         if kind == "isolation_probe":
             if "--fail-isolation-probe" in flags:
                 return "Task failed, no result."

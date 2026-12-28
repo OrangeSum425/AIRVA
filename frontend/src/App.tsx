@@ -99,7 +99,7 @@ export function App() {
 
   // Preferences
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
-    const saved = localStorage.getItem('mira_theme_pref');
+    const saved = localStorage.getItem('airva_theme_pref') || localStorage.getItem('mira_theme_pref');
     if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
     return 'dark';
   });
@@ -140,7 +140,7 @@ export function App() {
     const apply = () => {
       const resolved = resolveTheme(themePref);
       document.documentElement.setAttribute('data-theme', resolved);
-      localStorage.setItem('mira_theme_pref', themePref);
+      localStorage.setItem('airva_theme_pref', themePref);
       void getDesktopBridge()?.setTheme(resolved);
     };
     apply();
@@ -213,14 +213,14 @@ export function App() {
   // Desktop notification deep-link bridge (T22)
   useEffect(() => {
     const w = window as unknown as {
-      __miraNavigateTarget?: (target: {
+      __airvaNavigateTarget?: (target: {
         project_id?: string;
         task_id?: string;
         approval_id?: string;
         view?: PrimaryView;
       }) => void;
     };
-    w.__miraNavigateTarget = (target) => {
+    w.__airvaNavigateTarget = (target) => {
       if (!target || typeof target !== 'object') return;
       if (target.project_id) setActiveProjectId(target.project_id);
       if (target.task_id) {
@@ -237,7 +237,7 @@ export function App() {
       }
     };
     return () => {
-      delete w.__miraNavigateTarget;
+      delete w.__airvaNavigateTarget;
     };
   }, [refreshTaskDetail]);
 
@@ -325,7 +325,7 @@ export function App() {
           setActiveView('overview');
         }
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '初始化 MIRA 失败');
+        showToast(err instanceof Error ? err.message : '初始化 AIRVA 失败');
       } finally {
         if (alive) setLoading(false);
       }
@@ -606,8 +606,8 @@ export function App() {
 
   if (loading) {
     return (
-      <div className="mira-frame" style={{ alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)' }}>
-        正在启动 MIRA 科研协作工作台…
+      <div className="airva-frame" style={{ alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)' }}>
+        正在启动 AIRVA 科研核验工作台…
       </div>
     );
   }
@@ -619,14 +619,14 @@ export function App() {
     activeView !== 'inbox';
 
   return (
-    <div className="mira-frame">
+    <div className="airva-frame">
       {/* Persistent Left Navigation Rail (Solid #101010 Dark / #F4F4F3 Light) */}
       {railOpen && (
-        <aside className={`mira-rail ${isNarrow ? 'drawer-open' : ''}`} data-testid="main-nav-rail">
-          <div className="mira-rail-header">
-            <div className="mira-brand">
-              <span className="mira-brand-mark">M</span>
-              <span>MIRA</span>
+        <aside className={`airva-rail ${isNarrow ? 'drawer-open' : ''}`} data-testid="main-nav-rail">
+          <div className="airva-rail-header">
+            <div className="airva-brand">
+              <span className="airva-brand-mark">A</span>
+              <span>AIRVA</span>
             </div>
             <button
               type="button"
@@ -638,7 +638,7 @@ export function App() {
             </button>
           </div>
 
-          <div className="mira-rail-scroll">
+          <div className="airva-rail-scroll">
             {/* Primary Navigation */}
             <div className="rail-nav-group">
               <button
@@ -832,7 +832,7 @@ export function App() {
           </div>
 
           {/* Rail Footer: Settings + 6-Language Switcher + Quiet Workspace Mode Switch */}
-          <div className="mira-rail-footer">
+          <div className="airva-rail-footer">
             <button
               type="button"
               className={`rail-item ${activeView === 'settings' ? 'active' : ''}`}
@@ -885,7 +885,7 @@ export function App() {
       )}
 
       {/* Right Main Stage */}
-      <main className="mira-stage">
+      <main className="airva-stage">
         {/* Minimal Solid Stage Header (NO duplicated model/effort switcher!) */}
         <header className="stage-header">
           <div className="stage-header-left">
@@ -1017,11 +1017,11 @@ export function App() {
         {showCleanOnboarding ? (
           <div className="onboarding-stage" data-testid="clean-onboarding">
             <div className="onboarding-card">
-              <div className="mira-brand" style={{ fontSize: 18 }}>
-                <span className="mira-brand-mark" style={{ width: 28, height: 28, fontSize: 14 }}>
-                  M
+              <div className="airva-brand" style={{ fontSize: 18 }}>
+                <span className="airva-brand-mark" style={{ width: 28, height: 28, fontSize: 14 }}>
+                  A
                 </span>
-                <span>MIRA · {t('onboard.badge')}</span>
+                <span>AIRVA · {t('onboard.badge')}</span>
               </div>
               <div style={{ fontSize: 15, color: 'var(--text-secondary)', lineHeight: 1.7 }}>
                 {t('onboard.subtitle')}

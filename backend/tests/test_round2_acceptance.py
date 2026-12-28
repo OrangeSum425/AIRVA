@@ -17,7 +17,7 @@ from app.main import create_app
 @pytest.fixture()
 def real_env(tmp_path: Path):
     """Normal clean start: Real workspace starts with ZERO fake projects."""
-    paths = RuntimePaths(tmp_path / "mira_data", workspace_mode="real")
+    paths = RuntimePaths(tmp_path / "airva_data", workspace_mode="real")
     app = create_app(runtime_paths=paths, seed=False, initial_mode="real")
     client = TestClient(app)
     headers = {"X-Workbench-Session": LOCAL_SESSION_TOKEN}
@@ -27,7 +27,7 @@ def real_env(tmp_path: Path):
 @pytest.fixture()
 def demo_env(tmp_path: Path):
     """Isolated offline demo workspace with 2 synthetic projects."""
-    paths = RuntimePaths(tmp_path / "mira_demo_data", workspace_mode="demo")
+    paths = RuntimePaths(tmp_path / "airva_demo_data", workspace_mode="demo")
     app = create_app(runtime_paths=paths, seed=True, initial_mode="demo")
     client = TestClient(app)
     headers = {"X-Workbench-Session": LOCAL_SESSION_TOKEN}
@@ -284,7 +284,7 @@ def test_t23_legacy_migration_backup_isolation_and_idempotency(tmp_path: Path):
     legacy_db.write_bytes(old_rt.db_path.read_bytes())
     orig_bytes = legacy_db.read_bytes()
 
-    new_paths = RuntimePaths(tmp_path / "new_mira_appdata", workspace_mode="real")
+    new_paths = RuntimePaths(tmp_path / "new_airva_appdata", workspace_mode="real")
     new_app = create_app(runtime_paths=new_paths, seed=False, initial_mode="real")
     c = TestClient(new_app)
     headers = {"X-Workbench-Session": LOCAL_SESSION_TOKEN}

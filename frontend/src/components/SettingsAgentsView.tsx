@@ -210,7 +210,7 @@ export function SettingsAgentsView({
   const handlePickLegacyDir = async () => {
     const bridge = getDesktopBridge();
     if (bridge) {
-      const picked = await bridge.pickDirectory('选择旧版 MIRA 的 runtime 目录');
+      const picked = await bridge.pickDirectory('选择旧版工作台的 runtime 目录');
       if (picked.ok && picked.path) {
         setLegacyPath(picked.path);
       }
@@ -344,7 +344,7 @@ export function SettingsAgentsView({
           </div>
 
           <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            当前本地数据目录（与程序安装目录完全分离，升级卸载不删数据）：{dataDir || '%LOCALAPPDATA%\\MIRA'}
+            当前本地数据目录（与程序安装目录完全分离，升级卸载不删数据）：{dataDir || '%LOCALAPPDATA%\\AIRVA'}
           </div>
         </div>
 

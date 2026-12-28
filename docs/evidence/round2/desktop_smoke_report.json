@@ -21,7 +21,7 @@
         "hasOverview": true,
         "kpiCount": 2,
         "hasPending": true,
-        "bodyText": "M\nMIRA\n新任务\n概览\n待我处理\n1\n科研记录\n项目\n响应研究\n单管响应与双窗复核\n+ 新建任务\n独立核验\n设置\n界面语言\n简体中文\nEnglish\nFrançais\n日本語\nItaliano\nDeutsch\n离线示例空间\n切回本地\n工作台概览\n概览\n2026 年 12 月 28 日 · 星期一\n打开本地项目目录\n待我处理\n1\n包含需要确认的执行授权、科研裁决或发布决定\n活跃项目\n离线示例\n2\n所有项目当前均处于空闲或已就绪状态\n待"
+        "bodyText": "A\nAIRVA\n新任务\n概览\n待我处理\n1\n科研记录\n项目\n响应研究\n单管响应与双窗复核\n+ 新建任务\n独立核验\n设置\n界面语言\n简体中文\nEnglish\nFrançais\n日本語\nItaliano\nDeutsch\n离线示例空间\n切回本地\n工作台概览\n概览\n2026 年 12 月 28 日 · 星期一\n打开本地项目目录\n待我处理\n1\n包含需要确认的执行授权、科研裁决或发布决定\n活跃项目\n离线示例\n2\n所有项目当前均处于空闲或已就绪状态\n"
       }
     },
     {
@@ -128,18 +128,18 @@
     }
   ],
   "screenshots": [
-    "E:\\MIRA_CleanVerify\\Evidence\\01_clean_cold_start_dark.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\02_overview_dark.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\03_main_dispatch_dark.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\03b_main_dispatch_tree_dark.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\04_inbox_approval_dark.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\05_results_figure_dark.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\06_records_impact_dark.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\07_overview_light.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\08_main_dispatch_light.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\09_inbox_approval_light.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\10_results_figure_light.png",
-    "E:\\MIRA_CleanVerify\\Evidence\\11_narrow_960_dark.png"
+    "E:\\AIRVA_CleanVerify\\Evidence\\01_clean_cold_start_dark.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\02_overview_dark.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\03_main_dispatch_dark.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\03b_main_dispatch_tree_dark.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\04_inbox_approval_dark.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\05_results_figure_dark.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\06_records_impact_dark.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\07_overview_light.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\08_main_dispatch_light.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\09_inbox_approval_light.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\10_results_figure_light.png",
+    "E:\\AIRVA_CleanVerify\\Evidence\\11_narrow_960_dark.png"
   ],
   "errors": []
 }

@@ -17,7 +17,8 @@ export const LOCALE_OPTIONS: LocaleOption[] = [
   { code: 'de', label: 'Deutsch', short: 'DE' },
 ];
 
-const STORAGE_KEY = 'mira_ui_language';
+const STORAGE_KEY = 'airva_ui_language';
+const LEGACY_STORAGE_KEY = 'mira_ui_language';
 
 const ZH_CN = {
   // Navigation & shell
@@ -50,7 +51,7 @@ const ZH_CN = {
   // Cold start onboarding
   'onboard.badge': '本地科研工作区',
   'onboard.title': '打开本地研究项目，开始多 Agent 交叉核验',
-  'onboard.subtitle': 'MIRA 将真实项目目录与离线演示空间完全隔离。打开本地目录后，主 Agent（如 Neon）可自动分析项目并与独立审核方（如 Codex）异步交叉核对。',
+  'onboard.subtitle': 'AIRVA 将真实项目目录与离线演示空间完全隔离。打开本地目录后，主 Agent（如 Neon）可自动分析项目并与独立审核方（如 Codex）异步交叉核对。',
   'onboard.openLocal': '打开本地项目目录',
   'onboard.enterDemo': '进入独立离线示例空间',
   'onboard.setupAgents': '检测与配置本机 Agent CLI',
@@ -148,7 +149,7 @@ const EN: Dict = {
   'topbar.toggleSidebar': 'Toggle sidebar',
   'onboard.badge': 'Local Research Workspace',
   'onboard.title': 'Open a local research directory for multi-agent cross-verification',
-  'onboard.subtitle': 'MIRA strictly isolates real project folders from offline demos. Once opened, your Lead Agent (e.g., Neon) analyzes project files while an independent reviewer (e.g., Codex) cross-checks asynchronously.',
+  'onboard.subtitle': 'AIRVA strictly isolates real project folders from offline demos. Once opened, your Lead Agent (e.g., Neon) analyzes project files while an independent reviewer (e.g., Codex) cross-checks asynchronously.',
   'onboard.openLocal': 'Open Local Project Folder',
   'onboard.enterDemo': 'Enter Isolated Offline Demo',
   'onboard.setupAgents': 'Detect & Verify Local Agent CLIs',
@@ -239,7 +240,7 @@ const FR: Dict = {
   'topbar.toggleSidebar': 'Afficher/masquer le panneau',
   'onboard.badge': 'Espace de recherche local',
   'onboard.title': 'Ouvrez un dossier de recherche pour lancer la contre-vérification multi-agents',
-  'onboard.subtitle': 'MIRA isole strictement vos projets réels de la démo hors ligne. L’agent principal (ex. Neon) analyse vos fichiers locaux pendant qu’un vérificateur indépendant (ex. Codex) contrôle de façon asynchrone.',
+  'onboard.subtitle': 'AIRVA isole strictement vos projets réels de la démo hors ligne. L’agent principal (ex. Neon) analyse vos fichiers locaux pendant qu’un vérificateur indépendant (ex. Codex) contrôle de façon asynchrone.',
   'onboard.openLocal': 'Ouvrir un dossier local',
   'onboard.enterDemo': 'Ouvrir la démo isolée',
   'onboard.setupAgents': 'Détecter et vérifier les CLI locales',
@@ -330,7 +331,7 @@ const JA: Dict = {
   'topbar.toggleSidebar': 'サイドバー開閉',
   'onboard.badge': 'ローカル研究ワークスペース',
   'onboard.title': 'ローカル研究フォルダを開き、複数 Agent の独立検証を開始',
-  'onboard.subtitle': 'MIRA は実プロジェクトとデモ空間を物理的に分離します。フォルダを開くと、主 Agent（Neon など）が解析を行い、独立レビュアー（Codex など）が非同期で交差検証します。',
+  'onboard.subtitle': 'AIRVA は実プロジェクトとデモ空間を物理的に分離します。フォルダを開くと、主 Agent（Neon など）が解析を行い、独立レビュアー（Codex など）が非同期で交差検証します。',
   'onboard.openLocal': 'ローカルフォルダを開く',
   'onboard.enterDemo': '独立オフラインデモを開く',
   'onboard.setupAgents': 'ローカル Agent CLI を検出・検証',
@@ -421,7 +422,7 @@ const IT: Dict = {
   'topbar.toggleSidebar': 'Mostra/nascondi barra',
   'onboard.badge': 'Spazio di ricerca locale',
   'onboard.title': 'Apri una cartella di ricerca per la verifica incrociata multi-agente',
-  'onboard.subtitle': 'MIRA separa rigorosamente i progetti reali dalla demo offline. L’agente principale (es. Neon) analizza i file locali mentre un revisore indipendente (es. Codex) verifica in modo asincrono.',
+  'onboard.subtitle': 'AIRVA separa rigorosamente i progetti reali dalla demo offline. L’agente principale (es. Neon) analizza i file locali mentre un revisore indipendente (es. Codex) verifica in modo asincrono.',
   'onboard.openLocal': 'Apri cartella locale',
   'onboard.enterDemo': 'Apri demo offline isolata',
   'onboard.setupAgents': 'Rileva e verifica CLI locali',
@@ -512,7 +513,7 @@ const DE: Dict = {
   'topbar.toggleSidebar': 'Seitenleiste umschalten',
   'onboard.badge': 'Lokaler Forschungsarbeitsbereich',
   'onboard.title': 'Lokales Forschungsprojekt öffnen und Multi-Agenten-Gegenprüfung starten',
-  'onboard.subtitle': 'MIRA trennt reale Projektordner strikt von Offline-Demos. Der Haupt-Agent (z. B. Neon) analysiert lokale Dateien, während ein unabhängiger Prüfer (z. B. Codex) asynchron gegenprüft.',
+  'onboard.subtitle': 'AIRVA trennt reale Projektordner strikt von Offline-Demos. Der Haupt-Agent (z. B. Neon) analysiert lokale Dateien, während ein unabhängiger Prüfer (z. B. Codex) asynchron gegenprüft.',
   'onboard.openLocal': 'Lokalen Projektordner öffnen',
   'onboard.enterDemo': 'Isolierte Offline-Demo öffnen',
   'onboard.setupAgents': 'Lokale Agent-CLIs erkennen & prüfen',
@@ -598,7 +599,8 @@ const I18nContext = createContext<I18nContextValue>({
 
 function readInitialLocale(): LocaleCode {
   try {
-    const saved = window.localStorage.getItem(STORAGE_KEY) as LocaleCode | null;
+    const saved = (window.localStorage.getItem(STORAGE_KEY) ||
+      window.localStorage.getItem(LEGACY_STORAGE_KEY)) as LocaleCode | null;
     if (saved && saved in CATALOGS) return saved;
   } catch {
     // ignore storage errors
